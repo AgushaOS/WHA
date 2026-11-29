@@ -126,7 +126,7 @@ inline SBREncodeResult sbr_analyze(
         result.shape_mask[i] = best_mask;
 
         const float rms =
-            sqrtf(static_cast<float>(sum_sq / N) + eps);
+            sqrtf(static_cast<float>(sum_sq / N));
 
         const float crest = max_abs / (rms + eps);
 

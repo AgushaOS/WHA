@@ -174,8 +174,13 @@ inline void sbr_decode_v23(SBRDecodeResult& result,
             if (rms_idx > (uint32_t)max_idx) rms_idx = max_idx;
         }
         result.rms_idx[idx] = rms_idx;
-        float log_rms = SCALE_LOG_MIN + rms_idx * (SCALE_LOG_MAX - SCALE_LOG_MIN) / max_idx;
-        result.rms[idx] = exp10f(log_rms);
+        if (rms_idx == 0) {
+            result.rms[idx] = 0.0f;
+        } else {
+            float log_rms =
+                SCALE_LOG_MIN + rms_idx * (SCALE_LOG_MAX - SCALE_LOG_MIN) / max_idx;
+            result.rms[idx] = exp10f(log_rms);
+        }
     }
 }
 
@@ -350,15 +355,6 @@ inline void sbr_synthesize(
 
             const float* wm = nullptr;
 
-            if (has_noise) {
-                for (auto& e : wcache.entries) {
-                    if (e.N == N) {
-                        wm = e.data.data();
-                        break;
-                    }
-                }
-            }
-
             for (int j = 0; j < N; ++j) {
 
                 const float sign = sbr_random_sign(
@@ -485,8 +481,7 @@ inline void sbr_synthesize(
                 (seg_src_energy[s] + 1e-12f)
             );
 
-            if (sbr.shape_mask[i] == 0)
-                gain *= 1.1f;
+            gain *= 0.81;
 
             for (int j = start; j < end; ++j)
                 dst[j] *= gain;

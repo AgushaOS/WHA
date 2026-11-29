@@ -591,7 +591,7 @@ std::vector<uint8_t> compress_block_adaptive_joint(
 
     int sbr_end = (enable_sbr && block_is_full) ? (14 * band_count / 16) : 0;
 
-    SBREncodeResult sbr = sbr_analyze(left_coeffs, active0, sbr_end, band_count, SBR_W0, SBR_W1);
+    SBREncodeResult sbr = sbr_analyze(ch0_bands, active0, sbr_end, band_count, SBR_W0, SBR_W1);
 
     std::vector<uint8_t> header;
     std::vector<std::vector<std::vector<float>>> for_quant0(1);
