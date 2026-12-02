@@ -13,6 +13,7 @@ protected:
     mutable std::vector<float> scratch_ext;
     mutable std::vector<float> scratch_even;
     mutable std::vector<float> tmp;
+    mutable std::vector<size_t> scratch_parent_sizes;
 
     void reconstruct_block(const float* __restrict source,
                            float* __restrict destination,
@@ -50,7 +51,6 @@ protected:
         }
 
         constexpr float INV64 = 1.0f / 64.0f;
-
         for (size_t i = 0; i < even_len; ++i) {
             float* __restrict p = pd + i;
 
@@ -119,8 +119,9 @@ protected:
 
     void reconstruct_tree(float* __restrict data,
                           size_t N,
-                          std::vector<size_t> band_sizes,
-                          int level) const {
+                          std::vector<size_t>& band_sizes,
+                          int level,
+                          std::vector<size_t>& parent_sizes) const {
         if (N == 0 || level == 0)
             return;
 
@@ -129,7 +130,6 @@ protected:
 
         float* source = data;
         float* destination = tmp.data();
-        std::vector<size_t> parent_sizes;
         parent_sizes.reserve(band_sizes.size() / 2);
 
         for (int L = level; L > 0; --L) {
@@ -188,7 +188,8 @@ public:
             }
             band_sizes.swap(next_sizes);
         }
-        reconstruct_tree(data.data(), data.size(), std::move(band_sizes), level);
+        reconstruct_tree(data.data(), data.size(), band_sizes, level,
+                         scratch_parent_sizes);
         return std::move(data);
     }
 };
@@ -196,27 +197,33 @@ public:
 
 class PWPT : public DD64out {
 private:
+    mutable std::vector<size_t> band_sizes_scratch;
+    mutable std::vector<size_t> natural_shapes_scratch;
+    mutable std::vector<size_t> band_offsets_scratch;
 
     static inline int gray_code(int i) {
         return i ^ (i >> 1);
     }
 
-    static std::vector<size_t> natural_band_shapes(
+    static void natural_band_shapes(
         const std::vector<std::vector<float>>& subbands,
-        int levels)
+        int levels,
+        std::vector<size_t>& shapes,
+        std::vector<size_t>& natural)
     {
-        std::vector<size_t> shapes(subbands.size());
+        shapes.resize(subbands.size());
         for (size_t i = 0; i < subbands.size(); ++i)
             shapes[i] = subbands[i].size();
 
         if (levels > 1) {
-            std::vector<size_t> natural(shapes.size());
+            natural.resize(shapes.size());
             for (size_t i = 0; i < shapes.size(); ++i)
                 natural[static_cast<size_t>(gray_code(static_cast<int>(i)))] =
                     shapes[i];
             shapes.swap(natural);
+        } else {
+            natural.clear();
         }
-        return shapes;
     }
 
 public:
@@ -252,32 +259,17 @@ public:
         if (subbands.size() != static_cast<size_t>(total_bands))
             throw std::invalid_argument("WPT band count does not match level");
 
-        const std::vector<size_t> band_sizes =
-            natural_band_shapes(subbands, levels);
-        std::vector<size_t> band_offsets(band_sizes.size() + 1, 0);
+        std::vector<size_t>& band_sizes = band_sizes_scratch;
+        natural_band_shapes(subbands, levels, band_sizes, natural_shapes_scratch);
+        std::vector<size_t>& band_offsets = band_offsets_scratch;
+        band_offsets.resize(band_sizes.size() + 1);
+        band_offsets[0] = 0;
         for (size_t i = 0; i < band_sizes.size(); ++i)
             band_offsets[i + 1] = band_offsets[i] + band_sizes[i];
         const size_t N = band_offsets.back();
         if (N == 0) {
             data.clear();
             return;
-        }
-
-        float attenuation = 1.0f;
-
-        int atten_start = total_bands;
-
-        if (sr >= 44100.0f) {
-            atten_start = total_bands * 3 / 4;
-
-            attenuation = 8.0f;
-
-            const float bitrate_per_channel =
-                target_kbps / channels;
-
-            if (bitrate_per_channel >= 32.0f && bitrate_per_channel < 64.0f) {
-                attenuation *= 8.0f;
-            }
         }
 
         data.resize(N);
@@ -295,15 +287,10 @@ public:
 
             const float* __restrict src = subbands[i].data();
             float* __restrict out = dst + dst_offset;
-            if (i >= atten_start && attenuation != 1.0f) {
-                for (size_t j = 0; j < band_size; ++j)
-                    out[j] = src[j] * attenuation;
-            } else {
-                std::memcpy(out, src, band_size * sizeof(float));
-            }
+            std::memcpy(out, src, band_size * sizeof(float));
         }
 
-        reconstruct_tree(dst, N, band_sizes, levels);
+        reconstruct_tree(dst, N, band_sizes, levels, scratch_parent_sizes);
     }
 };
 

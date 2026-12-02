@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <cstring>
+#include <fstream>
 #include <fftw3.h>
 
 #ifndef M_PI
@@ -41,6 +42,7 @@ public:
          }
          
          apply_subband_enhancement_ = (kbps_per_channel_ < 64.0f);
+         low_bitrate_mode_ = (kbps_per_channel_ < 32.0f);
 
          in_     = fftwf_alloc_real(NFFT);
          out_c_  = fftwf_alloc_complex(NBINS);
@@ -50,6 +52,14 @@ public:
          if (!in_ || !out_c_ || !in_c2r_ || !out_) throw std::runtime_error("PowCodec: FFTW alloc failed");
          
          const char* wisdom_file = "fftw_wisdom.dat";
+         std::ifstream wisdom_probe(wisdom_file, std::ios::binary);
+         if (!wisdom_probe.good()) {
+             std::ifstream decoder_wisdom_probe("decoder/fftw_wisdom.dat",
+                                                std::ios::binary);
+             if (decoder_wisdom_probe.good())
+                 wisdom_file = "decoder/fftw_wisdom.dat";
+         }
+         wisdom_probe.close();
          fftwf_import_wisdom_from_filename(wisdom_file);
          r2c_ = fftwf_plan_dft_r2c_1d(NFFT, in_, out_c_, FFTW_MEASURE);
          c2r_ = fftwf_plan_dft_c2r_1d(NFFT, in_c2r_, out_, FFTW_MEASURE);
@@ -68,10 +78,6 @@ public:
          for (int i = 0; i < HOP; ++i)
              win_norm_[i] = win_sq_[i] + win_sq_[i + HOP];
          
-         for (auto& ch : channels_) {
-             ch.queue.reserve(1024 * 1024); 
-             ch.acc.reserve(1024 * 1024);
-         }
      }
 
     ~PowCodec() {
@@ -145,6 +151,7 @@ private:
     float kbps_per_channel_; 
     float max_mag_multiplier_ = 1.0f;     
     bool apply_subband_enhancement_ = false; 
+    bool low_bitrate_mode_ = false;
     
     std::vector<ChannelState> channels_;
     std::vector<std::vector<float>> ch_out_; 
@@ -164,10 +171,11 @@ private:
         constexpr float EPS = 1e-20f;
         constexpr float EPS_SQ = EPS * EPS;
 
-        constexpr float INV_GAMMA = 1.1764705882352941f;
-        constexpr float SHAPE_EXPONENT = INV_GAMMA * 0.5f;
+        const float SHAPE_EXPONENT =
+            0.5f / (low_bitrate_mode_ ? 0.75f : gamma_);
 
-        constexpr float VALLEY_EXPONENT = 1.5f;
+        const float VALLEY_EXPONENT =
+            kbps_per_channel_ < 24.0f ? 2.5f : 1.5f;
         constexpr int NUM_SUBBANDS = 32;
 
         for (int i = 0; i < NFFT; ++i)

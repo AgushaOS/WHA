@@ -519,7 +519,7 @@ std::vector<uint8_t> compress_block_adaptive_joint(
     std::vector<float> energy0 = std::move(be.e0);
     std::vector<float> energy1 = std::move(be.e1);
 
-    apply_base_pow(energy0, energy1, band_count);
+    apply_base_pow(energy0, energy1, band_count, target_kbps, num_channels);
     bool has_transient = detect_strong_transient(
         energy0, energy1, band_count, stereo, SETTINGS.transient_ratio_threshold);
     apply_adaptive_pow(energy0, energy1, band_count, stereo, target_kbps, has_transient);

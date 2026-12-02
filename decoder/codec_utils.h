@@ -6,10 +6,17 @@
 
 static constexpr float SCALE_LOG_MIN = -6.0f;
 static constexpr float SCALE_LOG_MAX =  1.0f;
+static constexpr float SBR_RMS_MIN = 1e-6f;
+static constexpr int SBR_RMS_BITS = 6;
+
+inline float sbr_index_to_rms(uint32_t idx, int sb) {
+    int max_idx = (1 << sb) - 1;
+    if (idx > (uint32_t)max_idx) idx = max_idx;
+    float log_step = SCALE_LOG_MIN + idx * (SCALE_LOG_MAX - SCALE_LOG_MIN) / max_idx;
+    return exp10f(log_step);
+}
 
 inline int get_scale_bits(int band_idx) {
-    return 8;
-    if (band_idx < 1) return 12;
     return 8;
 }
 

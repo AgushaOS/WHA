@@ -10,6 +10,14 @@
 extern float SBR_W0;
 extern float SBR_W1;
 
+int get_scale_bits_sbr(int idx, int total_bands) {
+    if (idx < total_bands / 2) {
+        return 8;
+    }
+    return SBR_RMS_BITS;
+}
+
+
 inline void get_sbr_shape_weights(uint8_t mask, float w0, float w1, float out[4]) {
     float sum = 0.0f;
 
@@ -132,9 +140,9 @@ inline SBREncodeResult sbr_analyze(
 
         result.noise_flag[i] = (crest < 3.5f);
 
-        const int sb = get_scale_bits(i);
+        const int sb = get_scale_bits_sbr(i, band_count);
 
-        result.rms_idx[i] = get_scale_idx(rms, sb);
+        result.rms_idx[i] = sbr_rms_to_index(rms, sb);
         // std::cout << result.rms_idx[i] << ' ';
     }
     // std::cout << '\n';

@@ -46,8 +46,10 @@ inline DualAllocResult allocate_bits_dual(
     sqrt_coeff_count.resize(n);
     active.assign(n, 1);
 
-    for (int64_t i = 0; i < energy0.size() * 4 / 16; i++) {
-        bits0[i] = 2;
+    if (target_kbps / (stereo ? 2 : 1 ) >= 24.0f) {
+        for (int64_t i = 0; i < energy0.size() * 4 / 16; i++) {
+            bits0[i] = 2;
+        }
     }
 
     if (target_kbps / (stereo ? 2 : 1) <= 96.0f) {
@@ -58,14 +60,28 @@ inline DualAllocResult allocate_bits_dual(
 
     if (stereo) {
         if (target_kbps < 128) {
-
             if (target_kbps < 96) {
-                if (energy0[0] > energy1[0]) {
-                    bits0[0] = 4;
-                    bits1[0] = 3;
+                if (target_kbps < 48) {
+                    if (priority0.size() == 16) {
+                        bits0[0] = 3;
+                        bits1[0] = 3;
+                    } else {
+                        if (energy0[0] > energy1[0]) {
+                            bits0[0] = 4;
+                            bits1[0] = 3;
+                        } else {
+                            bits0[0] = 3;
+                            bits1[0] = 4; 
+                        }
+                    }
                 } else {
-                    bits0[0] = 3;
-                    bits1[0] = 4; 
+                    if (energy0[0] > energy1[0]) {
+                        bits0[0] = 4;
+                        bits1[0] = 3;
+                    } else {
+                        bits0[0] = 3;
+                        bits1[0] = 4; 
+                    }
                 }
             } else {
                 bits0[0] = 4;

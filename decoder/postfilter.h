@@ -108,13 +108,21 @@ public:
     int process(const float* in, int n_in, float* out) {
         in_fifo.insert(in_fifo.end(), in, in + n_in);
         int produced = 0;
+        size_t consumed = 0;
         
-        while ((int)in_fifo.size() >= c.nfft) {
-            processFrame(in_fifo.data(), out + produced);
+        while (in_fifo.size() - consumed >= static_cast<size_t>(c.nfft)) {
+            processFrame(in_fifo.data() + consumed, out + produced);
             produced += c.hop;
-            std::memmove(in_fifo.data(), in_fifo.data() + c.hop,
-                        (in_fifo.size() - c.hop) * sizeof(float));
-            in_fifo.resize(in_fifo.size() - c.hop);
+            consumed += static_cast<size_t>(c.hop);
+        }
+
+        if (consumed > 0) {
+            const size_t remaining = in_fifo.size() - consumed;
+            if (remaining > 0) {
+                std::memmove(in_fifo.data(), in_fifo.data() + consumed,
+                             remaining * sizeof(float));
+            }
+            in_fifo.resize(remaining);
         }
         
         return produced;

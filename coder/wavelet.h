@@ -208,27 +208,6 @@ private:
                     *p *= 0.0f;
             }
             }
-            const int atten_start = total_bands * 3 / 4;
-
-            for (int i = atten_start; i < total_bands; ++i) {
-                float* begin = data.data() + i * band_size;
-                float* end   = begin + band_size;
-
-                for (float* p = begin; p != end; ++p)
-                    *p *= 0.125f;
-            }
-
-            if (32 <= bitrate / float(channels) &&
-                bitrate / float(channels) < 64)
-            {
-                for (int i = atten_start; i < total_bands; ++i) {
-                    float* begin = data.data() + i * band_size;
-                    float* end   = begin + band_size;
-
-                    for (float* p = begin; p != end; ++p)
-                        *p *= 0.125f;
-                }
-            }
         }
 
         std::vector<std::vector<float>> tree(total_bands);

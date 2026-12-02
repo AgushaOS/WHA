@@ -252,10 +252,11 @@ static inline int decode_kidx_huff(BitReaderMSB& r, int slot) {
     }
     throw std::runtime_error("Invalid kidx Huffman code");
 }
-static inline std::vector<uint32_t> decode_kidx_huff_vec(BitReaderMSB& r, size_t n, int slot) {
-    std::vector<uint32_t> out(n);
-    for (size_t i = 0; i < n; ++i) out[i] = (uint32_t)decode_kidx_huff(r, slot);
-    return out;
+static inline void decode_kidx_huff_vec(BitReaderMSB& r, size_t n, int slot,
+                                        std::vector<uint32_t>& out) {
+    out.resize(n);
+    for (size_t i = 0; i < n; ++i)
+        out[i] = (uint32_t)decode_kidx_huff(r, slot);
 }
 
 struct WptHuffSlotDecoder {
@@ -491,6 +492,14 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
     uint64_t frames_written = 0;
     SBRDecodeResult sbr;
     std::vector<int> idx_list_scratch;
+    std::vector<uint32_t> k_sub_vals0, k_sub_vals1, kidx_changed_scratch;
+    std::vector<uint8_t> kidx_reuse_scratch;
+    std::vector<int> is_coeff_scratch;
+    k_sub_vals0.reserve(32);
+    k_sub_vals1.reserve(32);
+    kidx_changed_scratch.reserve(32);
+    kidx_reuse_scratch.reserve(32);
+    is_coeff_scratch.reserve(128);
 
     auto write_samples = [&](const std::vector<float>& samples) {
         if (samples.empty()) return;
@@ -716,20 +725,22 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         const auto decode_k_sub_modes = [&](const std::vector<uint8_t>& active,
                                             int active_count,
                                             const std::vector<uint8_t>& previous_active,
-                                            const std::vector<uint8_t>& previous_modes) {
-            std::vector<uint32_t> values;
+                                            const std::vector<uint8_t>& previous_modes,
+                                            std::vector<uint32_t>& values) {
+            values.clear();
             values.reserve(static_cast<size_t>(active_count));
             const bool use_prediction = can_state_pred && payload_reader.read_bits(1) != 0;
             if (!use_prediction) {
                 const int slot = static_cast<int>(payload_reader.read_bits(3));
                 if (slot >= 8)
                     throw std::runtime_error("Invalid kidx Huffman slot");
-                values = decode_kidx_huff_vec(payload_reader, static_cast<size_t>(active_count), slot);
-                return values;
+                decode_kidx_huff_vec(payload_reader,
+                                     static_cast<size_t>(active_count), slot, values);
+                return;
             }
 
-            std::vector<uint8_t> reuse;
-            reuse.reserve(static_cast<size_t>(active_count));
+            kidx_reuse_scratch.clear();
+            kidx_reuse_scratch.reserve(static_cast<size_t>(active_count));
             int changed_count = 0;
             for (int band = 0; band < expected_band_count; ++band) {
                 if (!active[band])
@@ -742,41 +753,38 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                     if (payload_reader.read_bits(1) == 0)
                         throw std::runtime_error("Invalid kidx prediction for unavailable state");
                 }
-                reuse.push_back(reuse_previous ? 1 : 0);
+                kidx_reuse_scratch.push_back(reuse_previous ? 1 : 0);
                 if (!reuse_previous)
                     ++changed_count;
             }
 
-            int slot = 0;
-            std::vector<uint32_t> changed_values;
+            kidx_changed_scratch.clear();
             if (changed_count > 0) {
-                slot = static_cast<int>(payload_reader.read_bits(3));
+                const int slot = static_cast<int>(payload_reader.read_bits(3));
                 if (slot >= 8)
                     throw std::runtime_error("Invalid kidx Huffman slot");
-                changed_values =
-                    decode_kidx_huff_vec(payload_reader, static_cast<size_t>(changed_count), slot);
+                decode_kidx_huff_vec(payload_reader, static_cast<size_t>(changed_count),
+                                     slot, kidx_changed_scratch);
             }
             size_t reuse_idx = 0;
             size_t changed_idx = 0;
             for (int band = 0; band < expected_band_count; ++band) {
                 if (!active[band])
                     continue;
-                if (reuse[reuse_idx++])
+                if (kidx_reuse_scratch[reuse_idx++])
                     values.push_back(previous_modes[band]);
                 else
-                    values.push_back(changed_values[changed_idx++]);
+                    values.push_back(kidx_changed_scratch[changed_idx++]);
             }
             if (values.size() != static_cast<size_t>(active_count))
                 throw std::runtime_error("kidx prediction count mismatch");
-            return values;
         };
 
-        std::vector<uint32_t> k_sub_vals0 =
-            decode_k_sub_modes(active0, active_count0, pred_state.prev_active0, pred_state.prev_k_sub0);
-        std::vector<uint32_t> k_sub_vals1;
+        decode_k_sub_modes(active0, active_count0, pred_state.prev_active0,
+                           pred_state.prev_k_sub0, k_sub_vals0);
         if (stereo)
-            k_sub_vals1 =
-                decode_k_sub_modes(active1, active_count1, pred_state.prev_active1, pred_state.prev_k_sub1);
+            decode_k_sub_modes(active1, active_count1, pred_state.prev_active1,
+                               pred_state.prev_k_sub1, k_sub_vals1);
 
         quant0.resize(expected_band_count);
         quant1.resize(expected_band_count);
@@ -897,17 +905,18 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                     }
 
                     const bool use_rice = payload_reader.read_bits(1) != 0;
-                    std::vector<int> coeff_syms;
                     size_t coeff_count = 0;
                     for (int idx : is_indices)
                         coeff_count += idx < segmented_threshold ? 4 : 1;
-                    coeff_syms.reserve(coeff_count);
+                    is_coeff_scratch.clear();
+                    is_coeff_scratch.reserve(coeff_count);
                     if (!use_rice) {
                         const int table_idx = static_cast<int>(payload_reader.read_bits(3));
                         if (table_idx >= IS_TBL_SLOTS)
                             throw std::runtime_error("Invalid IS table index");
                         for (size_t i = 0; i < coeff_count; ++i)
-                            coeff_syms.push_back(decode_is_coeff_with_table(payload_reader, table_idx));
+                            is_coeff_scratch.push_back(
+                                decode_is_coeff_with_table(payload_reader, table_idx));
                     } else {
                         const int rice_mode = static_cast<int>(payload_reader.read_bits(2));
                         if (rice_mode >= 4)
@@ -930,7 +939,7 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                                     predictor = previous;
                                 } else if (rice_mode == 2) {
                                     predictor = idx < segmented_threshold && segment > 0
-                                        ? coeff_syms.back()
+                                        ? is_coeff_scratch.back()
                                         : previous_lane[segment];
                                 } else if (rice_mode == 3 && can_state_pred &&
                                            idx < (int)pred_state.prev_is_valid.size() &&
@@ -940,7 +949,7 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                                 const int sym = predictor + zigzag_decode(residual);
                                 if (sym < IS_TBL_LO || sym > IS_TBL_HI)
                                     throw std::runtime_error("Invalid IS Rice coefficient");
-                                coeff_syms.push_back(sym);
+                                is_coeff_scratch.push_back(sym);
                                 previous = sym;
                                 previous_lane[segment] = sym;
                             }
@@ -952,11 +961,13 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                         if (idx < segmented_threshold) {
                             is_use_segmented[idx] = true;
                             for (int s = 0; s < 4; ++s) {
-                                is_r[idx][s] = dequantize_r_centered(coeff_syms[coeff_idx++], bits);
+                                is_r[idx][s] = dequantize_r_centered(
+                                    is_coeff_scratch[coeff_idx++], bits);
                             }
                         } else {
                             is_use_segmented[idx] = false;
-                            is_r[idx].fill(dequantize_r_centered(coeff_syms[coeff_idx++], bits));
+                            is_r[idx].fill(dequantize_r_centered(
+                                is_coeff_scratch[coeff_idx++], bits));
                         }
                     }
                 }

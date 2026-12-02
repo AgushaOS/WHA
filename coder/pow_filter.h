@@ -40,6 +40,7 @@ public:
          } else {
              max_mag_multiplier_ = 1.0f;
          }
+         low_bitrate_mode_ = (kbps_per_channel_ < 32.0f);
 
          in_     = fftwf_alloc_real(NFFT);
          out_    = fftwf_alloc_complex(NBINS);
@@ -136,6 +137,7 @@ private:
     float gamma_;
     float kbps_per_channel_; 
     float max_mag_multiplier_ = 1.0f; 
+    bool low_bitrate_mode_ = false;
     
     std::vector<ChannelState> channels_;
     std::vector<std::vector<float>> ch_out_; 
@@ -149,7 +151,8 @@ private:
     void processFrame(const float* frame) {
         constexpr float EPS = 1e-20f;
         constexpr float EPS_SQ = EPS * EPS;
-        constexpr float SCALE_EXPONENT = (0.85f - 1.0f) * 0.5f;
+        const float pow_gamma = low_bitrate_mode_ ? 0.75f : gamma_;
+        const float SCALE_EXPONENT = (pow_gamma - 1.0f) * 0.5f;
         for (int i = 0; i < NFFT; ++i)
             in_[i] = frame[i] * win_[i];
         fftwf_execute(r2c_);

@@ -13,6 +13,14 @@
 extern float SBR_W0;
 extern float SBR_W1;
 
+
+int get_scale_bits_sbr(int idx, int total_bands) {
+    if (idx < total_bands / 2) {
+        return 8;
+    }
+    return SBR_RMS_BITS;
+}
+
 inline void get_sbr_shape_weights(uint8_t mask, float w0, float w1, float out[4]) {
     float sum = 0.0f;
     float v[4];
@@ -157,7 +165,7 @@ inline void sbr_decode_v23(SBRDecodeResult& result,
         const uint32_t quotient = reader.read_unary();
         const uint32_t remainder = k_sbr > 0 ? reader.read_bits(k_sbr) : 0;
         const uint32_t val = (quotient << k_sbr) | remainder;
-        int sb = get_scale_bits(idx);
+        int sb = get_scale_bits_sbr(idx, expected_bands);
         int max_idx = (1 << sb) - 1;
         uint32_t rms_idx;
 
@@ -174,13 +182,7 @@ inline void sbr_decode_v23(SBRDecodeResult& result,
             if (rms_idx > (uint32_t)max_idx) rms_idx = max_idx;
         }
         result.rms_idx[idx] = rms_idx;
-        if (rms_idx == 0) {
-            result.rms[idx] = 0.0f;
-        } else {
-            float log_rms =
-                SCALE_LOG_MIN + rms_idx * (SCALE_LOG_MAX - SCALE_LOG_MIN) / max_idx;
-            result.rms[idx] = exp10f(log_rms);
-        }
+        result.rms[idx] = sbr_index_to_rms(rms_idx, sb);
     }
 }
 
@@ -481,7 +483,9 @@ inline void sbr_synthesize(
                 (seg_src_energy[s] + 1e-12f)
             );
 
-            gain *= 0.81;
+
+            // if (i < band_count / 2) 
+                gain *= 0.81;
 
             for (int j = start; j < end; ++j)
                 dst[j] *= gain;

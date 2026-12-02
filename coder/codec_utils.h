@@ -7,8 +7,6 @@
 
 inline int get_scale_bits(int band_idx) {
     return 8;
-    if (band_idx < 1) return 12;
-    return 8;
 }
 
 inline int compute_optimal_rice_k(const std::vector<uint32_t>& vals, int max_k = 7) {
@@ -54,6 +52,17 @@ inline float scale_and_bits_to_step(float scale, int bits) {
 
 static constexpr float SCALE_LOG_MIN = -6.0f;
 static constexpr float SCALE_LOG_MAX =  1.0f;
+static constexpr float SBR_RMS_MIN = 1e-6f;
+static constexpr int SBR_RMS_BITS = 6;
+
+inline uint32_t sbr_rms_to_index(float step, int sb) {
+    if (step <= 0.0f) return 0;
+    float log_s   = log10f(std::max(step, 1e-12f));
+    int   max_idx = (1 << sb) - 1;
+    int   idx     = (int)((log_s - SCALE_LOG_MIN) * max_idx / (SCALE_LOG_MAX - SCALE_LOG_MIN));
+    idx = std::clamp(idx, 0, max_idx);
+    return (uint32_t)idx;
+}
 
 inline uint32_t get_scale_idx(float step, int sb) {
     if (step <= 0.0f) return 0;

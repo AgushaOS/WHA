@@ -36,7 +36,18 @@ inline BandEnergy compute_band_energy(
     return result;
 }
 
-inline void apply_base_pow(std::vector<float>& e0, std::vector<float>& e1, int band_count) {
+inline void apply_base_pow(std::vector<float>& e0, std::vector<float>& e1, int band_count, float target_kbps, float num_channels) {
+    for (int i = band_count * 3 / 4; i < band_count; i++) {
+        e0[i] *= 0.015625;
+        e1[i] *= 0.015625;
+    }
+
+    if (target_kbps / num_channels < 64) {
+        for (int i = band_count * 3 / 4; i < band_count; i++) {
+            e0[i] *= 0.015625;
+            e1[i] *= 0.015625;
+        }
+    }
     for (int i = 0; i < band_count; ++i) {
         const float s0 = sqrtf(e0[i]);
         e0[i] = s0 * sqrtf(s0);
@@ -106,7 +117,7 @@ inline void apply_highfreq_attenuation(std::vector<float>& e0, std::vector<float
 
     size_t start;
     if (kbps_per_channel < 48.0f) {
-        start = !has_transient
+        start = (!has_transient || kbps_per_channel < 32)
             ? 3 * e0.size() / 8
             : 4 * e0.size() / 8;
     } else {
