@@ -64,8 +64,9 @@ inline DualAllocResult allocate_bits_dual(
                 if (target_kbps < 48) {
                     if (priority0.size() == 16) {
                         bits0[0] = 3;
-                        bits1[0] = 3;
-                    } else {
+                        bits1[0] = 3;                        
+                    } 
+                    else {
                         if (energy0[0] > energy1[0]) {
                             bits0[0] = 4;
                             bits1[0] = 3;

@@ -237,15 +237,6 @@ inline void sbr_synthesize(
 
     if (sbr_end <= 0) return;
 
-    bool has_noise = false;
-
-    for (int i = 0; i < sbr_end; ++i) {
-        if (!active0[i] && sbr.noise_flag[i]) {
-            has_noise = true;
-            break;
-        }
-    }
-
     struct WMeanEntry {
         int N;
         std::vector<float> data;
@@ -259,6 +250,15 @@ inline void sbr_synthesize(
     };
 
     static thread_local WMeanCache wcache;
+
+    bool has_noise = false;
+
+    for (int i = 0; i < sbr_end; ++i) {
+        if (!active0[i] && sbr.noise_flag[i]) {
+            has_noise = true;
+            break;
+        }
+    }
 
     if (has_noise &&
         (wcache.bs != block_size ||
@@ -335,6 +335,8 @@ inline void sbr_synthesize(
 
     source_used.assign(band_count, 0);
 
+    int previous_id = -1;
+
     for (int i = 0; i < sbr_end; ++i) {
 
         if (active0[i])
@@ -353,27 +355,37 @@ inline void sbr_synthesize(
 
         if (sbr.noise_flag[i]) {
 
-            const float amplitude = target_rms;
-
-            const float* wm = nullptr;
-
             for (int j = 0; j < N; ++j) {
-
                 const float sign = sbr_random_sign(
                     block_idx,
                     (uint32_t)i,
                     (uint32_t)j
                 );
 
-                dst[j] = amplitude * sign;
-
-                if (wm)
-                    dst[j] *= wm[j];
+                dst[j] = target_rms * sign;
             }
         }
         else {
-            int source_band = -1;
+            int free_sources = 0;
 
+            for (int src : available_sources) {
+                if (!source_used[src] &&
+                    !ch0_bands[src].empty())
+                {
+                    ++free_sources;
+                }
+            }
+
+            if (free_sources == 0) {
+                std::fill(
+                    source_used.begin(),
+                    source_used.end(),
+                    0
+                );
+                free_sources = source_used.size();
+            }
+
+            int source_band = -1;
             float best_weight = -1.0f;
 
             const int IDEAL_DISTANCE = 2;
@@ -383,7 +395,8 @@ inline void sbr_synthesize(
 
             for (int src : available_sources) {
 
-                if (source_used[src])
+                if (source_used[src] ||
+                    ch0_bands[src].empty())
                     continue;
 
                 const int distance =
@@ -414,24 +427,19 @@ inline void sbr_synthesize(
                 const int src_size =
                     (int)ch0_bands[source_band].size();
 
-                if (src_size > 0) {
-
-                    int sj = 0;
-
-                    for (int j = 0; j < N; ++j) {
-
-                        dst[j] = src[sj];
-
-                        if (++sj >= src_size)
-                            sj = 0;
-                    }
-                }
-                else {
-                    std::fill(dst, dst + N, 0.0f);
-                }
+                for (int j = 0; j < N; ++j)
+                    dst[j] = src[j % src_size];
             }
             else {
-                std::fill(dst, dst + N, 0.0f);
+                for (int j = 0; j < N; ++j) {
+                    const float sign = sbr_random_sign(
+                        block_idx,
+                        (uint32_t)i,
+                        (uint32_t)j
+                    );
+
+                    dst[j] = target_rms * sign;
+                }
             }
         }
 
@@ -483,9 +491,7 @@ inline void sbr_synthesize(
                 (seg_src_energy[s] + 1e-12f)
             );
 
-
-            // if (i < band_count / 2) 
-                gain *= 0.81;
+            gain *= 0.81f;
 
             for (int j = start; j < end; ++j)
                 dst[j] *= gain;
