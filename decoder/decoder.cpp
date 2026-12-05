@@ -401,8 +401,8 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
     uint32_t block_count = read_u32(f);
     float    target_kbps = read_f32(f);
     uint8_t  block_format_version = read_u8(f);
-    if (block_format_version != 39)
-        throw std::runtime_error("Unsupported block format version (only v39 supported)");
+    if (block_format_version != 40)
+        throw std::runtime_error("Unsupported block format version (only v40 supported)");
 
     uint32_t total_frames = read_u32(f);
 
@@ -540,21 +540,19 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
     for (uint32_t bi = 0; bi < block_count; ++bi) {
         uint16_t len16;
         f.read((char*)&len16, 2);
-        size_t block_len = len16;
+        if (!f) throw std::runtime_error("Block header truncated");
+
+        bool   use_long_block = (len16 & 0x8000) == 0;
+        bool   block_is_full  = (len16 & 0x4000) != 0;
+        size_t block_len      = (size_t)(len16 & 0x3FFF);
+
+        if (block_len == 0 || block_len >= 0x4000)
+            throw std::runtime_error("Invalid block length");
 
         blk.resize(block_len);
         f.read((char*)blk.data(), block_len);
         if ((size_t)f.gcount() < block_len)
             throw std::runtime_error("Block truncated");
-
-        if (blk.size() < 3) throw std::runtime_error("Block too small");
-
-        uint16_t payload_len_field;
-        memcpy(&payload_len_field, &blk[1], 2);
-        bool     use_long_block = (payload_len_field & 0x8000) == 0;
-        uint16_t payload_len    = payload_len_field & 0x7FFF;
-        uint8_t  k_scale_byte   = blk[0];
-        size_t   ptr = 3;
 
         int level       = use_long_block ? 5 : 4;
         int block_size  = use_long_block ? 2048 : 1024;
@@ -582,20 +580,11 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         const std::vector<float>& window    = wc.window;
         const std::vector<float>& window_sq = wc.window_sq;
 
-        bool block_is_full = (k_scale_byte & 0x80) != 0;
-        const bool reuse_scale_k = (k_scale_byte & 0x40) != 0;
-        int k_scale0 = 0;
-        int k_scale1 = 0;
-        if (reuse_scale_k) {
-            if (!can_state_pred || !pred_state.prev_scale_k_valid)
-                throw std::runtime_error("Invalid scale Rice predictor state");
-            k_scale0 = pred_state.prev_scale_k0;
-            k_scale1 = stereo ? pred_state.prev_scale_k1 : 0;
-        } else {
-            k_scale0 = k_scale_byte & 0x07;
-            k_scale1 = stereo ? ((k_scale_byte >> 3) & 0x07) : 0;
-        }
-        bool use_scale_pred = true;  
+        BitReaderMSB payload_reader(blk.data(), block_len);
+
+        const int k_scale0 = (int)payload_reader.read_bits(3);
+        const int k_scale1 = stereo ? (int)payload_reader.read_bits(3) : 0;
+        const bool use_scale_pred = true;
 
         int sbr_end = (decoder_enable_sbr && block_is_full)
                       ? (14 * expected_band_count / 16) : 0;
@@ -603,10 +592,6 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         mode_ms.resize(expected_band_count);
         active0.resize(expected_band_count);
         if (stereo) active1.resize(expected_band_count);
-
-        if (ptr + payload_len > blk.size()) throw std::runtime_error("Payload truncated");
-        BitReaderMSB payload_reader(blk.data() + ptr, payload_len);
-        ptr += payload_len;
 
         const bool predict_mode_ms = can_state_pred && payload_reader.read_bits(1) != 0;
         for (int i = 0; i < expected_band_count; i += 4) {
@@ -1122,10 +1107,6 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
     }
 
     drwav_uninit(&wav);
-    std::cout << "Decompressed: " << opts.output_wav
-              << " (frames=" << ola.output_pos
-              << ", sr=" << sr
-              << ", ch=" << (int)num_channels << ")" << std::endl;
 }
 
 int main(int argc, char** argv)

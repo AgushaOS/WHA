@@ -635,21 +635,16 @@ std::vector<uint8_t> compress_block_adaptive_joint(
     }
 
     int k_scale0 = compute_optimal_rice_k(scale_pred0);
+    if (k_scale0 > 7) k_scale0 = 7;
     int k_scale1 = stereo ? compute_optimal_rice_k(scale_pred1) : 0;
+    if (k_scale1 > 7) k_scale1 = 7;
     auto scale_vals0 = std::move(scale_pred0);
     auto scale_vals1 = std::move(scale_pred1);
 
-    const bool reuse_scale_k = can_state_pred && pred_state.prev_scale_k_valid &&
-        pred_state.prev_scale_k0 == k_scale0 &&
-        (!stereo || pred_state.prev_scale_k1 == k_scale1);
-    uint8_t k_scale_byte = reuse_scale_k
-        ? 0x40
-        : static_cast<uint8_t>((k_scale0 & 0x07) |
-              (stereo ? ((k_scale1 & 0x07) << 3) : 0));
-    if (block_is_full) k_scale_byte |= 0x80;
-    header.push_back(k_scale_byte);
-
     BitWriterMSB payload_writer;
+    payload_writer.write_bits((uint32_t)k_scale0, 3);
+    if (stereo) payload_writer.write_bits((uint32_t)k_scale1, 3);
+
     const auto write_mask = [&](size_t source_count, const auto& is_included,
                                 const auto& get_value,
                                 const auto& get_previous,
@@ -1036,15 +1031,11 @@ std::vector<uint8_t> compress_block_adaptive_joint(
 
     payload_writer.flush();
     auto payload = payload_writer.data();
-    if (payload.size() >= 0x8000) throw std::runtime_error("Block payload exceeds 32767 bytes");
 
-    uint16_t payload_len_field = (uint16_t)payload.size();
-    if (level != 5) payload_len_field |= 0x8000;
-    header.push_back(payload_len_field & 0xFF);
-    header.push_back((payload_len_field >> 8) & 0xFF);
+    if (payload.size() >= 0x4000)
+        throw std::runtime_error("Block payload exceeds 16383 bytes");
 
-    std::vector<uint8_t> out = header;
-    out.insert(out.end(), payload.begin(), payload.end());
+    std::vector<uint8_t> out(payload.begin(), payload.end());
 
     pred_state.prev_scale0 = full_scale0;
     pred_state.prev_scale1 = full_scale1;
@@ -1126,9 +1117,12 @@ void save_compressed_buffered(
     uint8_t ch = (uint8_t)num_channels; f.write((char*)&ch, 1);
     uint32_t block_count = (uint32_t)blocks.size(); f.write((char*)&block_count, 4);
     f.write((char*)&target_kbps, 4);
-    uint8_t block_format_version = 39;
+    uint8_t block_format_version = 40;   
     f.write((char*)&block_format_version, 1);
     f.write((char*)&total_frames, 4);
+
+    float per_channel_kbps = target_kbps / num_channels;
+    float overlap_factor = (per_channel_kbps <= 0.0f) ? 2.0f/3.0f : 1.0f;
 
     std::vector<uint8_t> write_buffer;
     write_buffer.reserve(write_buffer_blocks * 4096);
@@ -1136,19 +1130,35 @@ void save_compressed_buffered(
         if (!write_buffer.empty()) { f.write((char*)write_buffer.data(), write_buffer.size()); write_buffer.clear(); }
     };
 
+    int current_pos_sim = 0;
     for (uint32_t i = 0; i < block_count; ++i) {
         const auto& blk = blocks[i];
-        uint16_t len = (uint16_t)blk.size();
+        const bool is_long = block_modes[i];
+
+        int block_size  = is_long ? 2048 : 1024;
+        int right_ov    = is_long ? (int)(96 * overlap_factor) : (int)(48 * overlap_factor);
+        int hop         = block_size - right_ov;
+
+        bool is_full = (int)(current_pos_sim + block_size) <= (int)total_frames;
+
+        if (blk.size() >= 0x4000)
+            throw std::runtime_error("Block exceeds 14-bit length limit");
+
+        uint16_t len = (uint16_t)((uint16_t)blk.size()
+                                | (is_long ? 0x0000 : 0x8000)
+                                | (is_full ? 0x4000 : 0x0000));
         write_buffer.insert(write_buffer.end(), (char*)&len, (char*)&len + 2);
         write_buffer.insert(write_buffer.end(), blk.begin(), blk.end());
         if (write_buffer.size() >= write_buffer_blocks * 4096) flush_buffer();
+
+        current_pos_sim += hop;
     }
     flush_buffer();
     f.close();
 
     int long_blocks = (int)std::count(block_modes.begin(), block_modes.end(), true);
     int short_blocks = (int)block_count - long_blocks;
-    std::cout << "Saved container v30/block v39 to " << path << " ("
+    std::cout << "Saved container v30/block v40 to " << path << " ("
               << blocks.size() << " blocks, "
               << long_blocks << " long, "
               << short_blocks << " short, speed_mode=" << (speed_mode ? "yes" : "no")
@@ -1343,7 +1353,7 @@ compress_audio_streaming(const std::string& input_path, const CLIOptions& opts)
     drwav_uninit(&wav);
 
     uint32_t frames_out = (opts.max_blocks > 0 && blocks_raw.size() >= opts.max_blocks)
-                          ? 0u : (uint32_t)current_pos;
+                          ? 0u : (uint32_t)total_frames;
 
     return {
         std::move(blocks_raw),

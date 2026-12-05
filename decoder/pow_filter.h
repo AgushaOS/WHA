@@ -8,6 +8,8 @@
 #include <fstream>
 #include <fftw3.h>
 
+#include <bits/stdc++.h>
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -228,6 +230,9 @@ private:
             const int base_size = NBINS / NUM_SUBBANDS;
             const int remainder = NBINS % NUM_SUBBANDS;
 
+            constexpr float CV_THRESHOLD = 0.65f;
+            constexpr float PEAK_THRESHOLD = 2.0f;
+
             int offset = 0;
 
             for (int band = 0; band < NUM_SUBBANDS; ++band) {
@@ -235,40 +240,49 @@ private:
                     base_size + (band < remainder ? 1 : 0);
 
                 float sum = 0.0f;
+                float sum_sq = 0.0f;
+                float max_val = 0.0f;
 
-                for (int j = 0; j < size; ++j)
-                    sum += mag[offset + j];
+                for (int j = 0; j < size; ++j) {
+                    const float x = std::max(0.0f, mag[offset + j]);
 
-                band_levels[band] =
-                    sum / static_cast<float>(size);
+                    sum += x;
+                    sum_sq += x * x;
+                    max_val = std::max(max_val, x);
+                }
 
-                offset += size;
-            }
+                const float level = sum / static_cast<float>(size);
 
-            offset = 0;
+                band_levels[band] = level;
 
-            for (int band = 0; band < NUM_SUBBANDS; ++band) {
-                const int size =
-                    base_size + (band < remainder ? 1 : 0);
+                if (band < 16 && level > EPS) {
+                    const float variance = std::max(
+                        0.0f,
+                        sum_sq / static_cast<float>(size) - level * level
+                    );
 
-                if (band < 16) {
-                    const float level = band_levels[band];
+                    const float cv = std::sqrt(variance) / (level + EPS);
+                    const float peak_ratio = max_val / (level + EPS);
 
-                    if (level > EPS) {
+                    const bool peak_condition =
+                        cv > CV_THRESHOLD ||
+                        peak_ratio > PEAK_THRESHOLD;
+
+                    if (peak_condition) {
                         for (int j = 0; j < size; ++j) {
                             const int i = offset + j;
 
-                            const float x =
-                                mag[i] > 0.0f ? mag[i] : 0.0f;
+                            const float x = std::max(0.0f, mag[i]);
 
                             if (x < level) {
                                 mag[i] = level * powf(
-                                    x / level, VALLEY_EXPONENT
+                                    x / level,
+                                    VALLEY_EXPONENT
                                 );
                             }
                         }
                     }
-                } 
+                }
 
                 offset += size;
             }
