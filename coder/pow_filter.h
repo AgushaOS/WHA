@@ -40,6 +40,7 @@ public:
          } else {
              max_mag_multiplier_ = 1.0f;
          }
+
          low_bitrate_mode_ = (kbps_per_channel_ < 32.0f);
 
          in_     = fftwf_alloc_real(NFFT);

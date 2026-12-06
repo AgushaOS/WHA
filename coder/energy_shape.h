@@ -2,6 +2,7 @@
 #include <vector>
 #include <cmath>
 #include <algorithm>
+#include <bits/stdc++.h>
 #include <cstdint>
 
 struct BandEnergy {
@@ -137,7 +138,9 @@ inline void apply_highfreq_attenuation(std::vector<float>& e0, std::vector<float
     for (size_t i = start; i < end; ++i) {
         const float t = denom > 0.0f ? float(i - start) / denom : 1.0f;
         const float gain = start_gain + (end_gain - start_gain) * t;
+        // std::cout << std::fixed << std::setprecision(6) << e0[i] << '\n';
         e0[i] *= gain;
         e1[i] *= gain;
     }
 }
+
