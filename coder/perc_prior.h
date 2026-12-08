@@ -15,14 +15,15 @@ inline std::vector<float> compute_channel_priority(
     float num_channels)
 {
     constexpr float eps = 1e-12f;
-    constexpr float PEAK_THRESHOLD = 0.01f;
 
     const int band_count = (int)bands.size();
+
     if (band_count == 0)
         return {};
 
     if (prev_coeffs.size() != bands.size()) {
         prev_coeffs.resize(bands.size());
+
         for (int i = 0; i < band_count; ++i)
             prev_coeffs[i] = *bands[i];
     }
@@ -67,7 +68,8 @@ inline std::vector<float> compute_channel_priority(
         band_sqrt_e[i] = sqrtf(e + eps);
     }
 
-    const float global_sqrt_e = sqrtf(global_energy + eps) + eps;
+    const float global_sqrt_e =
+        sqrtf(global_energy + eps) + eps;
 
     const int total_bands = 1 << level;
 
@@ -91,28 +93,46 @@ inline std::vector<float> compute_channel_priority(
             : exp2f(0.5f * (float)level - (float)pc);
     }
 
-    freq_weight.assign(band_count, 1.0f);
+    freq_weight.resize(band_count);
 
-    for (int i = 0; i < total_bands && i < band_count; ++i) {
+    std::fill(
+        freq_weight.begin(),
+        freq_weight.end(),
+        1.0f
+    );
+
+    const int freq_count = std::min(total_bands, band_count);
+
+    for (int i = 0; i < freq_count; ++i) {
         const int old_index = i ^ (i >> 1);
 
         if (old_index < total_bands)
             freq_weight[i] = weight_original[old_index] * 0.75f;
     }
 
-    const bool use_tanh = (target_kbps / num_channels >= 40.0f);
+    const bool use_tanh =
+        (target_kbps / fmaxf(num_channels, 1.0f) >= 40.0f);
+
+    const float band_scale =
+        sqrtf(16.0f / (float)band_count);
+
+    const float smoothing =
+        powf(0.30f, 16.0f / (float)band_count);
 
     for (int i = 0; i < band_count; ++i) {
+
         const auto& cur = *bands[i];
         const auto& prev = prev_coeffs[i];
 
         const size_t cur_size = cur.size();
+        const size_t prev_size = prev.size();
 
         const float max_v = band_max[i];
         const float l1 = band_l1[i];
         const float abs_energy = band_energy[i];
 
-        const float mean = l1 / (float)std::max<size_t>(cur_size, 1);
+        const float mean =
+            l1 / (float)std::max<size_t>(cur_size, 1);
 
         const float peakiness =
             std::clamp(
@@ -136,12 +156,25 @@ inline std::vector<float> compute_channel_priority(
         float norm_prev = 0.0f;
         float norm_cur = 0.0f;
 
-        const size_t N = std::min(cur_size, prev.size());
+        float prev_energy = 0.0f;
+        float prev_peak = 0.0f;
 
-        for (size_t k = 0; k < N; ++k) {
-            corr      += cur[k] * prev[k];
-            norm_prev += prev[k] * prev[k];
-            norm_cur  += cur[k] * cur[k];
+        const size_t N = std::min(cur_size, prev_size);
+
+        for (size_t k = 0; k < prev_size; ++k) {
+            const float pv = prev[k];
+            const float ap = fabsf(pv);
+
+            prev_energy += pv * pv;
+            prev_peak = fmaxf(prev_peak, ap);
+
+            if (k < N) {
+                const float cv = cur[k];
+
+                corr += cv * pv;
+                norm_prev += pv * pv;
+                norm_cur += cv * cv;
+            }
         }
 
         const float predict =
@@ -181,6 +214,7 @@ inline std::vector<float> compute_channel_priority(
         float tonality = 0.0f;
 
         if (cur_size >= 16 && abs_energy > eps) {
+
             double s00 = 0.0;
             double s01 = 0.0;
             double s11 = 0.0;
@@ -205,14 +239,17 @@ inline std::vector<float> compute_channel_priority(
                 ar_energy += y * y;
             }
 
-            const double reg = ar_energy * 1e-6 / count;
+            const double reg =
+                ar_energy * 1e-6 / count;
 
             s00 += reg;
             s11 += reg;
 
-            const double det = s00 * s11 - s01 * s01;
+            const double det =
+                s00 * s11 - s01 * s01;
 
             if (std::fabs(det) > 1e-20) {
+
                 const double a1 =
                     (sy0 * s11 - sy1 * s01) / det;
 
@@ -222,17 +259,20 @@ inline std::vector<float> compute_channel_priority(
                 double prediction_error = 0.0;
 
                 for (int k = 2; k < count; ++k) {
+
                     const double predicted =
                         a1 * cur[k - 1] +
                         a2 * cur[k - 2];
 
-                    const double e = cur[k] - predicted;
+                    const double e =
+                        cur[k] - predicted;
 
                     prediction_error += e * e;
                 }
 
                 const double raw_tonality =
-                    1.0 - prediction_error / (ar_energy + eps);
+                    1.0 -
+                    prediction_error / (ar_energy + eps);
 
                 tonality =
                     std::clamp(
@@ -242,26 +282,69 @@ inline std::vector<float> compute_channel_priority(
             }
         }
 
-        const float cur_peak = max_v;
+        const float cur_rms =
+            sqrtf(abs_energy /
+                (float)std::max<size_t>(cur_size, 1));
 
-        float prev_peak = 0.0f;
+        const float prev_rms =
+            sqrtf(prev_energy /
+                (float)std::max<size_t>(prev_size, 1));
 
-        for (float v : prev)
-            prev_peak = fmaxf(prev_peak, fabsf(v));
+        const float noise_floor =
+            fmaxf(
+                global_sqrt_e /
+                sqrtf(
+                    (float)std::max<size_t>(
+                        1, cur_size * band_count
+                    )
+                ) * 0.015f,
+                1e-9f
+            );
 
-        float transient = 0.0f;
+        const float rms_ratio =
+            (cur_rms + noise_floor) /
+            (prev_rms + noise_floor);
 
-        if (cur_peak > PEAK_THRESHOLD &&
-            prev_peak > PEAK_THRESHOLD)
-        {
-            const float peak_ratio = cur_peak / prev_peak;
+        const float energy_attack =
+            std::clamp(
+                log2f(rms_ratio),
+                0.0f, 4.0f
+            );
 
-            transient =
-                std::clamp(
-                    log2f(peak_ratio + 1.0f),
-                    0.0f, 4.0f
-                );
-        }
+        const float peak_ratio =
+            (max_v + noise_floor) /
+            (prev_peak + noise_floor);
+
+        const float peak_attack =
+            std::clamp(
+                log2f(peak_ratio),
+                0.0f, 4.0f
+            );
+
+        const float cur_crest =
+            max_v / (cur_rms + noise_floor);
+
+        const float prev_crest =
+            prev_peak / (prev_rms + noise_floor);
+
+        const float crest_attack =
+            std::clamp(
+                log2f(
+                    (cur_crest + 1.0f) /
+                    (prev_crest + 1.0f)
+                ),
+                0.0f, 2.0f
+            );
+
+        float transient =
+            0.50f * energy_attack +
+            0.30f * peak_attack +
+            0.20f * crest_attack;
+
+        transient *= band_scale;
+
+        transient =
+            std::clamp(transient, 0.0f, 4.0f);
 
         float p_val =
             0.35f * predict +
@@ -282,10 +365,11 @@ inline std::vector<float> compute_channel_priority(
     if (prev_priority.size() != priority.size())
         prev_priority = priority;
 
-    for (int i = 0; i < band_count; ++i)
+    for (int i = 0; i < band_count; ++i) {
         priority[i] =
-            0.70f * priority[i] +
-            0.30f * prev_priority[i];
+            (1.0f - smoothing) * priority[i] +
+            smoothing * prev_priority[i];
+    }
 
     prev_priority = priority;
 
