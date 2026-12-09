@@ -103,21 +103,18 @@ static const uint8_t IS_INV_HUFF_LEN[16] = {
     1, 3, 4, 5, 4, 6, 6, 6, 4, 6, 6, 7, 5, 7, 6, 6
 };
 
-static const uint16_t ACTIVE_HUFF_CODE[16] = {
-    0x001, 0x002, 0x000, 0x003, 0x07D, 0x03F, 0x006, 0x001,
-    0x01E, 0x0F8, 0x00E, 0x003, 0x0F9, 0x002, 0x002, 0x001
-};
-static const uint8_t ACTIVE_HUFF_LEN[16] = {
-    2,  5,  6,  5, 12, 11, 8,  3, 10, 13, 9,  6, 13, 7,  6,  1
-};
 
-static const uint16_t MODE_MS_HUFF_CODE[16] = {
-    0x01, 0x00, 0x0F, 0x0C, 0x0D, 0x04, 0x14, 0x15,
-    0x01, 0x09, 0x08, 0x0B, 0x0E, 0x05, 0x03, 0x01
-};
-static const uint8_t MODE_MS_HUFF_LEN[16] = {
-    2, 5, 6, 6, 6, 7, 7, 7, 4, 6, 6, 6, 6, 7, 6, 1
-};
+static const uint16_t ACTIVE_HUFF_CODE[16] = 
+    { 0x0001, 0x0005, 0x001A, 0x001B, 0x0008, 0x0026, 0x0027, 0x0019, 0x0007, 0x0012, 0x0018, 0x0000, 0x0005, 0x0003, 0x0004, 0x0001 };
+
+static const uint8_t ACTIVE_HUFF_LEN[16] = 
+    { 1, 6, 7, 7, 7, 9, 9, 7, 5, 8, 7, 4, 5, 5, 5, 2 };
+
+static const uint16_t MODE_MS_HUFF_CODE[16] = 
+    { 0x0001, 0x0005, 0x0000, 0x0008, 0x0001, 0x001D, 0x001C, 0x003E, 0x0006, 0x004F, 0x0012, 0x0026, 0x001E, 0x004E, 0x007E, 0x007F };
+
+static const uint8_t MODE_MS_HUFF_LEN[16] = 
+    { 1, 4, 3, 5, 3, 6, 6, 7, 4, 8, 6, 7, 6, 8, 8, 8 };
 
 static const uint8_t HUFF_SMALL_LEN_TBL[5]  = { 4, 3, 1, 2, 4 };
 static const uint32_t HUFF_SMALL_CODE_TBL[5] = { 0x5u, 0x3u, 0x1u, 0x0u, 0x4u };
@@ -495,13 +492,13 @@ std::vector<uint8_t> compress_block_adaptive_joint(
                     i, band_count, total_bands, is_seg_threshold,
                     Y, r_arr, inv_arr, use_segmented);
                 if (choose_is) {
-                    is_band[i] = 1; mode_ms[i] = 1;
+                    is_band[i] = 1; mode_ms[i] = 0;
                     is_r_vals[i] = r_arr;
                     is_inv_flags[i] = inv_arr;
                     is_use_segmented[i] = use_segmented;
                     ch0_bands[i] = std::move(Y);
                 } else {
-                    is_band[i] = 0; mode_ms[i] = 0;
+                    is_band[i] = 0; mode_ms[i] = 1;
                     int n = (int)left_coeffs[i].size();
                     ch0_bands[i].resize(n); ch1_bands[i].resize(n);
                     for (int j = 0; j < n; ++j) {
@@ -704,7 +701,7 @@ std::vector<uint8_t> compress_block_adaptive_joint(
     if (stereo) {
         int is_start = use_is ? get_is_start_band(target_kbps, total_bands) : band_count;
         const auto is_excluded = [&](int band) {
-            return use_is && band >= is_start && mode_ms[band];
+            return use_is && band >= is_start && !mode_ms[band];
         };
         write_mask(static_cast<size_t>(band_count),
                    [&](size_t band) { return !is_excluded(static_cast<int>(band)); },

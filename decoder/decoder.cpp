@@ -73,21 +73,17 @@ static const uint8_t IS_INV_HUFF_LEN[16] = {
     1, 3, 4, 5, 4, 6, 6, 6, 4, 6, 6, 7, 5, 7, 6, 6
 };
 
-static const uint16_t ACTIVE_HUFF_CODE[16] = {
-    0x001, 0x002, 0x000, 0x003, 0x07D, 0x03F, 0x006, 0x001,
-    0x01E, 0x0F8, 0x00E, 0x003, 0x0F9, 0x002, 0x002, 0x001
-};
-static const uint8_t ACTIVE_HUFF_LEN[16] = {
-    2,  5,  6,  5, 12, 11, 8,  3, 10, 13, 9,  6, 13, 7,  6,  1
-};
+static const uint16_t ACTIVE_HUFF_CODE[16] = 
+    { 0x0001, 0x0005, 0x001A, 0x001B, 0x0008, 0x0026, 0x0027, 0x0019, 0x0007, 0x0012, 0x0018, 0x0000, 0x0005, 0x0003, 0x0004, 0x0001 };
 
-static const uint16_t MODE_MS_HUFF_CODE[16] = {
-    0x01, 0x00, 0x0F, 0x0C, 0x0D, 0x04, 0x14, 0x15,
-    0x01, 0x09, 0x08, 0x0B, 0x0E, 0x05, 0x03, 0x01
-};
-static const uint8_t MODE_MS_HUFF_LEN[16] = {
-    2, 5, 6, 6, 6, 7, 7, 7, 4, 6, 6, 6, 6, 7, 6, 1
-};
+static const uint8_t ACTIVE_HUFF_LEN[16] = 
+    { 1, 6, 7, 7, 7, 9, 9, 7, 5, 8, 7, 4, 5, 5, 5, 2 };
+
+static const uint16_t MODE_MS_HUFF_CODE[16] = 
+    { 0x0001, 0x0005, 0x0000, 0x0008, 0x0001, 0x001D, 0x001C, 0x003E, 0x0006, 0x004F, 0x0012, 0x0026, 0x001E, 0x004E, 0x007E, 0x007F };
+
+static const uint8_t MODE_MS_HUFF_LEN[16] = 
+    { 1, 4, 3, 5, 3, 6, 6, 7, 4, 8, 6, 7, 6, 8, 8, 8 };
 
 static const int WPT_HUFF_SLOT_MAP[8] = { 0, 1, 2, 4, 5, 6, 7, 8 };
 
@@ -102,12 +98,14 @@ static const SymCode ACTIVE_BY_LEN[14][8] = {
 };
 static const int ACTIVE_COUNT[14] = {0,1,1,1,0,2,3,1,1,1,1,1,1,2};
 
-static const SymCode MODE_MS_BY_LEN[8][8] = {
-    {{0,0}}, {{0x1,15}}, {{0x1, 0}}, {{0,0}}, {{0x1, 8}}, {{0x0, 1}},
-    {{0xF, 2}, {0xC, 3}, {0xD, 4}, {0x9, 9}, {0x8, 10}, {0xB, 11}, {0xE, 12}, {0x3, 14}},
-    {{0x4, 5}, {0x14, 6}, {0x15, 7}, {0x5, 13}}
+static const SymCode MODE_MS_BY_LEN[9][8] = {
+    {{0,0}}, {{0x1, 0}}, {{0,0}}, {{0x0, 2}, {0x1, 4}},
+    {{0x5, 1}, {0x6, 8}}, {{0x8, 3}},
+    {{0x1D, 5}, {0x1C, 6}, {0x12, 10}, {0x1E, 12}},
+    {{0x3E, 7}, {0x26, 11}},
+    {{0x4F, 9}, {0x4E, 13}, {0x7E, 14}, {0x7F, 15}}
 };
-static const int MODE_MS_COUNT[8] = {0,1,1,0,1,1,8,4};
+static const int MODE_MS_COUNT[9] = {0,1,0,2,2,1,4,2,4};
 
 static const SymCode IS_INV_BY_LEN[8][8] = {
     {{0,0}}, {{0x1, 0}}, {{0,0}}, {{0x0, 1}},
@@ -132,15 +130,16 @@ static void build_huffman_luts()
     constexpr int16_t NONE = INT16_MIN;
 
     std::fill(g_active_lut, g_active_lut + (1 << 14), NONE);
-    for (int len = 1; len <= 13; ++len) {
+    for (int sym = 0; sym < 16; ++sym) {
+        int len = ACTIVE_HUFF_LEN[sym];
+        if (len == 0) continue;
         int base = (1 << len) - 2;
-        for (int k = 0; k < ACTIVE_COUNT[len]; ++k)
-            g_active_lut[base + (int)ACTIVE_BY_LEN[len][k].code] =
-                (int16_t)ACTIVE_BY_LEN[len][k].sym;
+        g_active_lut[base + (int)ACTIVE_HUFF_CODE[sym]] =
+            (int16_t)sym;
     }
 
     std::fill(g_mode_ms_lut, g_mode_ms_lut + (1 << 8), NONE);
-    for (int len = 1; len <= 7; ++len) {
+    for (int len = 1; len <= 8; ++len) {
         int base = (1 << len) - 2;
         for (int k = 0; k < MODE_MS_COUNT[len]; ++k)
             g_mode_ms_lut[base + (int)MODE_MS_BY_LEN[len][k].code] =
@@ -211,7 +210,7 @@ static inline int huffman_decode_active(BitReaderMSB& r) {
 
 static inline int huffman_decode_mode_ms(BitReaderMSB& r) {
     uint32_t c = 0;
-    for (int len = 1; len <= 7; ++len) {
+    for (int len = 1; len <= 8; ++len) {
         c = (c << 1) | r.read_bits(1);
         int16_t s = g_mode_ms_lut[((1 << len) - 2) + (int)c];
         if (s != INT16_MIN) return s;
@@ -626,7 +625,7 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
             auto& idx_list = idx_list_scratch;
             idx_list.clear();
             for (int i = 0; i < expected_band_count; ++i) {
-                bool is_is_band = decoder_enable_is && (i >= is_start) && mode_ms[i];
+                bool is_is_band = decoder_enable_is && (i >= is_start) && !mode_ms[i];
                 if (!is_is_band) idx_list.push_back(i);
             }
             int non_is_count = (int)idx_list.size();
@@ -873,7 +872,7 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                 auto& is_indices = idx_list_scratch;
                 is_indices.clear();
                 for (int i = is_start; i < expected_band_count; ++i)
-                    if (mode_ms[i]) is_indices.push_back(i);
+                    if (!mode_ms[i]) is_indices.push_back(i);
 
                 if (!is_indices.empty()) {
                     is_used = true;
@@ -991,16 +990,14 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         if (stereo) {
             int is_start = get_is_start_band(target_kbps, total_bands);
             for (int i = 0; i < expected_band_count; ++i) {
-                if (mode_ms[i]) {
-                    if (decoder_enable_is && is_used && i >= is_start && is_start < expected_band_count) {
+                if (decoder_enable_is && i >= is_start && is_start < expected_band_count) {
+                    if (!mode_ms[i] && is_used) {
                         apply_is_inplace(ch0_bands[i], ch1_bands[i], is_r[i], is_inv[i], is_use_segmented[i]);
-                    } else {
+                    } else if (mode_ms[i]) {
                         ms_to_lr_inplace(ch0_bands[i], ch1_bands[i]);
                     }
                 } else {
-                    if (decoder_enable_is && is_used && i >= is_start && is_start < expected_band_count) {
-                        ms_to_lr_inplace(ch0_bands[i], ch1_bands[i]);
-                    }
+                    if (mode_ms[i]) ms_to_lr_inplace(ch0_bands[i], ch1_bands[i]);
                 }
             }
         }
@@ -1064,7 +1061,7 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         }
         const int is_state_start = get_is_start_band(target_kbps, total_bands);
         for (int idx = 0; idx < expected_band_count; ++idx) {
-            if (!is_used || idx < is_state_start || !mode_ms[idx])
+            if (!is_used || idx < is_state_start || mode_ms[idx])
                 continue;
             pred_state.prev_is_valid[idx] = 1;
             const int bits = get_r_bits(idx);
