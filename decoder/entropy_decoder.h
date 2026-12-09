@@ -60,6 +60,15 @@ public:
         return result;
     }
 
+    inline uint32_t peek_bits(int num_bits) {
+        if (num_bits <= 0) return 0;
+        ensure_bits(num_bits);
+        if (bit_count_ < num_bits) return 0;
+        const int shift = bit_count_ - num_bits;
+        const uint64_t mask = (1ULL << num_bits) - 1;
+        return static_cast<uint32_t>((buffer_ >> shift) & mask);
+    }
+
     inline uint32_t read_unary() {
         uint32_t q = 0;
         while (true) {
@@ -144,6 +153,25 @@ inline void apply_inverse_lpc(const std::vector<int32_t>& residual, int order, s
         case 3: apply_inverse_lpc_order3(residual, out); break;
         default: out = residual; break;
     }
+}
+
+inline uint32_t zigzag_encode(int32_t n) {
+    return (n << 1) ^ (n >> 31);
+}
+
+inline int compute_optimal_rice_k(const std::vector<uint32_t>& vals, int max_k = 7) {
+    int    best_k    = 0;
+    size_t best_bits = SIZE_MAX;
+    for (int k = 0; k <= max_k; ++k) {
+        size_t total = 0;
+        for (uint32_t v : vals)
+            total += (v >> k) + 1 + k;
+        if (total < best_bits) {
+            best_bits = total;
+            best_k    = k;
+        }
+    }
+    return best_k;
 }
 
 #endif // ENTROPY_DECODER_H

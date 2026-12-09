@@ -20,6 +20,8 @@ inline bool detect_transient_block_stereo(
     constexpr int MAX_N = 2048;
     constexpr int MAX_LEVELS = 6;
 
+    constexpr int HF_WINDOWS = 8;
+
     constexpr float INV_SQRT2 = 0.70710678118f;
     constexpr float EPSILON = 1e-12f;
 
@@ -27,6 +29,8 @@ inline bool detect_transient_block_stereo(
     constexpr float PEAK_THRESHOLD_OFF = 18.0f;
 
     constexpr float BASS_DOMINANCE_THRESHOLD = 3.0f;
+
+    constexpr float HF_TRANSIENT_THRESHOLD = 1.75f;
 
     if (N > MAX_N)
         return is_transient;
@@ -105,8 +109,60 @@ inline bool detect_transient_block_stereo(
         const float bass_dominance =
             bass_energy / (rest_energy + EPSILON);
 
-        const bool bass_dominates =
-            bass_dominance >= BASS_DOMINANCE_THRESHOLD;
+        if (bass_dominance >= BASS_DOMINANCE_THRESHOLD) {
+            state = false;
+            return false;
+        }
+
+        const int hf_count = detail_count[0];
+
+        if (hf_count < HF_WINDOWS) {
+            state = false;
+            return false;
+        }
+
+        float hf_window_energy[HF_WINDOWS] = {};
+
+        for (int i = 0; i < hf_count; ++i) {
+            const int window =
+                (i * HF_WINDOWS) / hf_count;
+
+            const float x0 = block[
+                (2 * i) * num_channels + channel
+            ];
+
+            const float x1 = block[
+                (2 * i + 1) * num_channels + channel
+            ];
+
+            const float d =
+                (x0 - x1) * INV_SQRT2;
+
+            hf_window_energy[window] += d * d;
+        }
+
+        float hf_total = 0.0f;
+        float hf_max = 0.0f;
+
+        for (int i = 0; i < HF_WINDOWS; ++i) {
+            const float e = hf_window_energy[i];
+
+            hf_total += e;
+
+            if (e > hf_max)
+                hf_max = e;
+        }
+
+        const float hf_mean =
+            hf_total / HF_WINDOWS;
+
+        const float hf_transient_score =
+            hf_max / (hf_mean + EPSILON);
+
+        if (hf_transient_score < HF_TRANSIENT_THRESHOLD) {
+            state = false;
+            return false;
+        }
 
         float peak_score = 0.0f;
 
@@ -129,11 +185,6 @@ inline bool detect_transient_block_stereo(
 
             if (detail_peak > peak_score)
                 peak_score = detail_peak;
-        }
-
-        if (bass_dominates) {
-            state = false;
-            return false;
         }
 
         if (!state) {
@@ -171,14 +222,28 @@ inline bool detect_strong_transient(const std::vector<float>& energy0,
     int band_count, bool stereo, float threshold)
 {
     if (band_count < 3) return false;
-    float total = 0.0f, high = 0.0f;
-    int   high_start = band_count / 4;
+
+    float total = 0.0f, high = 0.0f, bass = 0.0f;
+
+    const int high_start = band_count / 4;
+    const int bass_end = band_count / 8;
+
     for (int i = 0; i < band_count; ++i) {
         float e = energy0[i] + (stereo ? energy1[i] : 0.0f);
+
         total += e;
+
         if (i >= high_start)
             high += e;
+
+        if (i < bass_end)
+            bass += e;
     }
+
     if (total < 1e-12f) return false;
-    return ((high / total) > 0.15f);
+
+    const float high_ratio = high / total;
+    const float bass_ratio = bass / total;
+
+    return high_ratio > 0.15f && bass_ratio < 0.65f;
 }

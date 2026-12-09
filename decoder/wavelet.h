@@ -2,43 +2,55 @@
 #define WAVELET_H
 
 #include <vector>
+#include <cstddef>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
-#include <random>
 
 class DD64out {
 protected:
     mutable std::vector<float> scratch_ext;
+    mutable std::vector<float> scratch_even;
     mutable std::vector<float> tmp;
+    mutable std::vector<size_t> scratch_parent_sizes;
 
-    void reconstruct_block(float* __restrict data, size_t N) const {
+    void reconstruct_block(const float* __restrict source,
+                           float* __restrict destination,
+                           size_t N) const {
         if (N < 2) return;
 
         const size_t even_len = (N + 1) >> 1;
         const size_t odd_len  = N >> 1;
 
-        float* __restrict even = data;
-        float* __restrict odd  = data + even_len;
-
-        if (scratch_ext.size() < even_len + 16)
-            scratch_ext.resize(even_len + 16);
+        const size_t scratch_size = even_len + 16;
+        if (scratch_ext.size() < scratch_size)
+            scratch_ext.resize(scratch_size);
+        if (scratch_even.size() < scratch_size)
+            scratch_even.resize(scratch_size);
 
         float* __restrict pd = scratch_ext.data() + 3;
+        float* __restrict even = scratch_even.data() + 8;
+        const float* __restrict odd = source + even_len;
 
         std::memcpy(pd, odd, odd_len * sizeof(float));
 
-        pd[-1] = odd[0];
-        pd[-2] = odd[1];
-        pd[-3] = odd[2];
-
-        pd[odd_len]     = odd[odd_len - 1];
-        pd[odd_len + 1] = odd[odd_len - 2];
-        pd[odd_len + 2] = odd[odd_len - 3];
+        if (odd_len >= 3) {
+            pd[-1] = odd[0];
+            pd[-2] = odd[1];
+            pd[-3] = odd[2];
+            pd[odd_len]     = odd[odd_len - 1];
+            pd[odd_len + 1] = odd[odd_len - 2];
+            pd[odd_len + 2] = odd[odd_len - 3];
+        } else {
+            for (size_t i = 1; i <= 3; ++i) {
+                const size_t source = std::min(i - 1, odd_len - 1);
+                pd[-static_cast<ptrdiff_t>(i)] = odd[source];
+                pd[odd_len + i - 1] = odd[odd_len - 1 - source];
+            }
+        }
 
         constexpr float INV64 = 1.0f / 64.0f;
-
         for (size_t i = 0; i < even_len; ++i) {
             float* __restrict p = pd + i;
 
@@ -47,30 +59,34 @@ protected:
                  - 6.0f  * (p[-2] + p[1])
                  + 21.0f * (p[-1] + p[0])) * INV64;
 
-            even[i] -= upd;
+            even[i] = source[i] - upd;
         }
 
-        float* __restrict pe = scratch_ext.data() + 8;
-
-        std::memcpy(pe, even, even_len * sizeof(float));
-
-        pe[-1] = even[0];
-        pe[-2] = even[1];
-        pe[-3] = even[2];
-        pe[-4] = even[3];
-        pe[-5] = even[4];
-        pe[-6] = even[5];
-        pe[-7] = even[6];
-        pe[-8] = even[7];
-
-        pe[even_len]     = even[even_len - 1];
-        pe[even_len + 1] = even[even_len - 2];
-        pe[even_len + 2] = even[even_len - 3];
-        pe[even_len + 3] = even[even_len - 4];
-        pe[even_len + 4] = even[even_len - 5];
-        pe[even_len + 5] = even[even_len - 6];
-        pe[even_len + 6] = even[even_len - 7];
-        pe[even_len + 7] = even[even_len - 8];
+        float* __restrict pe = even;
+        if (even_len >= 8) {
+            pe[-1] = pe[0];
+            pe[-2] = pe[1];
+            pe[-3] = pe[2];
+            pe[-4] = pe[3];
+            pe[-5] = pe[4];
+            pe[-6] = pe[5];
+            pe[-7] = pe[6];
+            pe[-8] = pe[7];
+            pe[even_len]     = pe[even_len - 1];
+            pe[even_len + 1] = pe[even_len - 2];
+            pe[even_len + 2] = pe[even_len - 3];
+            pe[even_len + 3] = pe[even_len - 4];
+            pe[even_len + 4] = pe[even_len - 5];
+            pe[even_len + 5] = pe[even_len - 6];
+            pe[even_len + 6] = pe[even_len - 7];
+            pe[even_len + 7] = pe[even_len - 8];
+        } else {
+            for (size_t i = 1; i <= 8; ++i) {
+                const size_t source = std::min(i - 1, even_len - 1);
+                pe[-static_cast<ptrdiff_t>(i)] = pe[source];
+                pe[even_len + i - 1] = pe[even_len - 1 - source];
+            }
+        }
 
         constexpr float C0 = -0.0000063926f;
         constexpr float C1 =  0.0001106411f;
@@ -94,89 +110,124 @@ protected:
                 C6 * (p[-1] + p[2]) +
                 C7 * (p[0]  + p[1]);
 
-            odd[i] += pred;
+            destination[(i << 1) + 1] = odd[i] + pred;
         }
+
+        for (size_t i = 0; i < even_len; ++i)
+            destination[i << 1] = pe[i];
+    }
+
+    void reconstruct_tree(float* __restrict data,
+                          size_t N,
+                          std::vector<size_t>& band_sizes,
+                          int level,
+                          std::vector<size_t>& parent_sizes) const {
+        if (N == 0 || level == 0)
+            return;
 
         if (tmp.size() < N)
             tmp.resize(N);
 
-        for (size_t i = 0; i < even_len; ++i)
-            tmp[i << 1] = even[i];
+        float* source = data;
+        float* destination = tmp.data();
+        parent_sizes.reserve(band_sizes.size() / 2);
 
-        for (size_t i = 0; i < odd_len; ++i)
-            tmp[(i << 1) + 1] = odd[i];
+        for (int L = level; L > 0; --L) {
+            size_t source_offset = 0;
+            size_t destination_offset = 0;
+            parent_sizes.clear();
 
-        std::memcpy(data, tmp.data(), N * sizeof(float));
+            for (size_t i = 0; i < band_sizes.size(); i += 2) {
+                const size_t even_len = band_sizes[i];
+                const size_t odd_len = band_sizes[i + 1];
+                const size_t block_size = even_len + odd_len;
+                if (even_len != ((block_size + 1) >> 1) ||
+                    odd_len != (block_size >> 1))
+                    throw std::invalid_argument("Invalid WPT band shapes");
+
+                if (block_size == 1) {
+                    destination[destination_offset] = source[source_offset];
+                } else if (block_size > 1) {
+                    reconstruct_block(
+                        source + source_offset,
+                        destination + destination_offset,
+                        block_size);
+                }
+
+                source_offset += block_size;
+                destination_offset += block_size;
+                parent_sizes.push_back(block_size);
+            }
+
+            band_sizes.swap(parent_sizes);
+            std::swap(source, destination);
+        }
+
+        if (band_sizes.size() != 1 || band_sizes[0] != N)
+            throw std::invalid_argument("Invalid WPT band shapes");
+        if (source != data)
+            std::memcpy(data, source, N * sizeof(float));
     }
 
 public:
-    std::vector<float> wpt_reconstruct(std::vector<std::vector<float>> tree, int level) {
-        size_t bands = tree.size();
-        if (bands == 0) return {};
-        size_t band_size = tree[0].size();
-        std::vector<float> data(bands * band_size);
-        for (size_t i = 0; i < bands; ++i) {
-            std::memcpy(data.data() + i * band_size,
-                        tree[i].data(),
-                        band_size * sizeof(float));
-        }
-        const size_t N = data.size();
-        for (int L = level - 1; L >= 0; --L) {
-            size_t step = N >> L;
-            for (size_t offset = 0; offset < N; offset += step) {
-                reconstruct_block(data.data() + offset, step);
+
+    std::vector<float> wpt_reconstruct_flat(
+        std::vector<float>& data,
+        int level)
+    {
+        if (level < 0 || level >= 31)
+            throw std::invalid_argument("Invalid WPT level");
+
+        std::vector<size_t> band_sizes{data.size()};
+        for (int L = 0; L < level; ++L) {
+            std::vector<size_t> next_sizes;
+            next_sizes.reserve(band_sizes.size() * 2);
+            for (size_t size : band_sizes) {
+                next_sizes.push_back((size + 1) >> 1);
+                next_sizes.push_back(size >> 1);
             }
+            band_sizes.swap(next_sizes);
         }
-        return data;
+        reconstruct_tree(data.data(), data.size(), band_sizes, level,
+                         scratch_parent_sizes);
+        return std::move(data);
     }
 };
 
-uint64_t bi = 0;
 
 class PWPT : public DD64out {
 private:
-    static inline float fast_pow_1333(float x) {
-        return x * std::cbrt(x);
+    mutable std::vector<size_t> band_sizes_scratch;
+    mutable std::vector<size_t> natural_shapes_scratch;
+    mutable std::vector<size_t> band_offsets_scratch;
+
+    static inline int gray_code(int i) {
+        return i ^ (i >> 1);
     }
 
-    std::vector<int> gray_permutation(int level) const {
-        const int n = 1 << level;
-        std::vector<int> perm(n);
-
-        for (int i = 0; i < n; ++i)
-            perm[i] = i ^ (i >> 1);
-
-        return perm;
-    }
-
-    void apply_temporal_dither(
-        std::vector<float>& pcm,
-        float kbps_per_channel) const
+    static void natural_band_shapes(
+        const std::vector<std::vector<float>>& subbands,
+        int levels,
+        std::vector<size_t>& shapes,
+        std::vector<size_t>& natural)
     {
-        if (kbps_per_channel > 96.0f)
-            return;
+        shapes.resize(subbands.size());
+        for (size_t i = 0; i < subbands.size(); ++i)
+            shapes[i] = subbands[i].size();
 
-        const float AMPLITUDE = 3e-5f;
-
-        uint32_t seed = (uint32_t)bi * 1000000u + 1u;
-
-        for (size_t i = 0; i < pcm.size(); ++i) {
-            seed = seed * 1664525u + 1013904223u;
-            float rand1 =
-                static_cast<float>(seed) / 4294967296.0f;
-
-            seed = seed * 1664525u + 1013904223u;
-            float rand2 =
-                static_cast<float>(seed) / 4294967296.0f;
-
-            float dither =
-                (rand1 + rand2 - 1.0f) * AMPLITUDE;
-
-            pcm[i] += dither;
+        if (levels > 1) {
+            natural.resize(shapes.size());
+            for (size_t i = 0; i < shapes.size(); ++i)
+                natural[static_cast<size_t>(gray_code(static_cast<int>(i)))] =
+                    shapes[i];
+            shapes.swap(natural);
+        } else {
+            natural.clear();
         }
     }
 
 public:
+
     std::vector<float> iwpt(
         std::vector<std::vector<float>>& subbands,
         float sr,
@@ -184,50 +235,62 @@ public:
         float target_kbps,
         float channels)
     {
+        std::vector<float> data;
+        iwpt_into(subbands, sr, levels, target_kbps, channels, data);
+        return data;
+    }
+
+    void iwpt_into(
+        std::vector<std::vector<float>>& subbands,
+        float sr,
+        int levels,
+        float target_kbps,
+        float channels,
+        std::vector<float>& data)
+    {
+        if (levels < 0 || levels >= 31)
+            throw std::invalid_argument("Invalid WPT level");
         const int total_bands = 1 << levels;
 
-        bi++;
+        if (subbands.empty()) {
+            data.clear();
+            return;
+        }
+        if (subbands.size() != static_cast<size_t>(total_bands))
+            throw std::invalid_argument("WPT band count does not match level");
 
-        if (sr >= 44100) {
-            const int atten_start = total_bands * 3 / 4;
-
-            for (int i = atten_start; i < total_bands; ++i)
-                for (float& x : subbands[i])
-                    x *= 8.0f;
-
-            if (32 <= target_kbps / float(channels) &&
-                target_kbps / float(channels) < 64)
-            {
-                for (int i = atten_start; i < total_bands; ++i)
-                    for (float& x : subbands[i])
-                        x *= 8.0f;
-            }
+        std::vector<size_t>& band_sizes = band_sizes_scratch;
+        natural_band_shapes(subbands, levels, band_sizes, natural_shapes_scratch);
+        std::vector<size_t>& band_offsets = band_offsets_scratch;
+        band_offsets.resize(band_sizes.size() + 1);
+        band_offsets[0] = 0;
+        for (size_t i = 0; i < band_sizes.size(); ++i)
+            band_offsets[i + 1] = band_offsets[i] + band_sizes[i];
+        const size_t N = band_offsets.back();
+        if (N == 0) {
+            data.clear();
+            return;
         }
 
-        if (levels > 1) {
-            const auto perm = gray_permutation(levels);
+        data.resize(N);
 
-            std::vector<std::vector<float>> reordered(total_bands);
+        float* __restrict dst = data.data();
 
-            for (int i = 0; i < total_bands; ++i) {
-                reordered[perm[i]] = std::move(subbands[i]);
-            }
+        for (int i = 0; i < total_bands; ++i) {
+            const size_t natural_band =
+                levels > 1 ? static_cast<size_t>(gray_code(i))
+                           : static_cast<size_t>(i);
+            const size_t dst_offset = band_offsets[natural_band];
+            const size_t band_size = subbands[i].size();
+            if (band_size == 0)
+                continue;
 
-            subbands = std::move(reordered);
+            const float* __restrict src = subbands[i].data();
+            float* __restrict out = dst + dst_offset;
+            std::memcpy(out, src, band_size * sizeof(float));
         }
 
-        std::vector<float> pcm =
-            wpt_reconstruct(subbands, levels);
-
-        const float kbps_per_channel =
-            target_kbps / float(channels);
-
-        apply_temporal_dither(
-            pcm,
-            kbps_per_channel
-        );
-
-        return pcm;
+        reconstruct_tree(dst, N, band_sizes, levels, scratch_parent_sizes);
     }
 };
 

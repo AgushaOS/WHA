@@ -1,96 +1,152 @@
+#pragma once
+#include <vector>
+#include <cmath>
+#include <algorithm>
+#include <cstdint>
+
 inline std::vector<float> compute_channel_priority(
-    const std::vector<std::vector<float>>& coeffs,
+    const std::vector<const std::vector<float>*>& bands,
     std::vector<std::vector<float>>& prev_coeffs,
     const std::vector<int>& coeff_counts,
     float target_kbps,
     int sr,
     int level,
-    bool is_side_channel)
+    bool is_side_channel,
+    float num_channels)
 {
-    const float eps = 1e-12f;
+    constexpr float eps = 1e-12f;
 
-    const int band_count = (int)coeffs.size();
+    const int band_count = (int)bands.size();
 
-    if (prev_coeffs.size() != coeffs.size())
-        prev_coeffs = coeffs;
+    if (band_count == 0)
+        return {};
+
+    if (prev_coeffs.size() != bands.size()) {
+        prev_coeffs.resize(bands.size());
+
+        for (int i = 0; i < band_count; ++i)
+            prev_coeffs[i] = *bands[i];
+    }
 
     static thread_local std::vector<float> priority;
+    static thread_local std::vector<float> band_sqrt_e;
+    static thread_local std::vector<float> band_energy;
+    static thread_local std::vector<float> band_max;
+    static thread_local std::vector<float> band_l1;
+    static thread_local std::vector<float> weight_original;
+    static thread_local std::vector<float> freq_weight;
+    static thread_local std::vector<float> prev_priority;
+
     priority.resize(band_count);
+    band_sqrt_e.resize(band_count);
+    band_energy.resize(band_count);
+    band_max.resize(band_count);
+    band_l1.resize(band_count);
 
     float global_energy = 0.0f;
 
-    for (const auto& band : coeffs)
-        for (float v : band)
-            global_energy += v * v;
+    for (int i = 0; i < band_count; ++i) {
+        const auto& band = *bands[i];
 
-    const float global_energy_sq = global_energy + eps;
+        float e = 0.0f;
+        float l1 = 0.0f;
+        float max_v = 0.0f;
+
+        for (float v : band) {
+            const float a = fabsf(v);
+
+            e += v * v;
+            l1 += a;
+            max_v = fmaxf(max_v, a);
+        }
+
+        band_energy[i] = e;
+        band_max[i] = max_v;
+        band_l1[i] = l1;
+
+        global_energy += e;
+        band_sqrt_e[i] = sqrtf(e + eps);
+    }
+
+    const float global_sqrt_e =
+        sqrtf(global_energy + eps) + eps;
 
     const int total_bands = 1 << level;
 
-    std::vector<float> weight_original(total_bands, 1.0f);
+    float exp2_tab[64];
 
-    for (int i = 0; i < total_bands; ++i) {
-        const int popcnt =
-            __builtin_popcount((unsigned)i);
+    {
+        const int n = std::min(level, 63);
+        const float half_level = 0.5f * (float)level;
 
-        const float w =
-            std::exp2((level - 2 * popcnt) * 0.5f);
-
-        weight_original[i] = w;
+        for (int p = 0; p <= n; ++p)
+            exp2_tab[p] = exp2f(half_level - (float)p);
     }
 
-    std::vector<float> freq_weight(
-        band_count,
+    weight_original.resize(total_bands);
+
+    for (int i = 0; i < total_bands; ++i) {
+        const int pc = __builtin_popcount((unsigned)i);
+
+        weight_original[i] = (pc < 64)
+            ? exp2_tab[pc]
+            : exp2f(0.5f * (float)level - (float)pc);
+    }
+
+    freq_weight.resize(band_count);
+
+    std::fill(
+        freq_weight.begin(),
+        freq_weight.end(),
         1.0f
     );
 
-    for (int i = 0;
-         i < total_bands && i < band_count;
-         ++i)
-    {
-        const int old_index =
-            i ^ (i >> 1);
+    const int freq_count = std::min(total_bands, band_count);
+
+    for (int i = 0; i < freq_count; ++i) {
+        const int old_index = i ^ (i >> 1);
 
         if (old_index < total_bands)
-            freq_weight[i] =
-                weight_original[old_index] * 0.75f;
+            freq_weight[i] = weight_original[old_index] * 0.75f;
     }
+
+    const bool use_tanh =
+        (target_kbps / fmaxf(num_channels, 1.0f) >= 40.0f);
+
+    const float band_scale =
+        sqrtf(16.0f / (float)band_count);
+
+    const float smoothing =
+        powf(0.30f, 16.0f / (float)band_count);
 
     for (int i = 0; i < band_count; ++i) {
 
-        const auto& cur = coeffs[i];
+        const auto& cur = *bands[i];
         const auto& prev = prev_coeffs[i];
 
-        float max_v = 0.0f;
-        float l1 = 0.0f;
+        const size_t cur_size = cur.size();
+        const size_t prev_size = prev.size();
 
-        for (float v : cur) {
-            const float a = std::fabs(v);
-            max_v = std::max(max_v, a);
-            l1 += a;
-        }
+        const float max_v = band_max[i];
+        const float l1 = band_l1[i];
+        const float abs_energy = band_energy[i];
 
         const float mean =
-            l1 / std::max<size_t>(cur.size(), 1);
+            l1 / (float)std::max<size_t>(cur_size, 1);
 
-        float peakiness =
-            (max_v - mean) /
-            (max_v + eps);
+        const float peakiness =
+            std::clamp(
+                (max_v - mean) / (max_v + eps),
+                0.0f, 1.0f
+            );
 
-        peakiness =
-            std::clamp(peakiness, 0.0f, 1.0f);
+        const float band_sqrt = band_sqrt_e[i];
 
-        float abs_energy = 0.0f;
-
-        for (float v : cur)
-            abs_energy += v * v;
-
-        float energy_local =
-            std::sqrt(abs_energy + eps) /
-            (std::sqrt(global_energy_sq) + eps);
-
-        energy_local =
-            std::clamp(energy_local, 0.0f, 1.0f);
+        const float energy_local =
+            std::clamp(
+                band_sqrt / global_sqrt_e,
+                0.0f, 1.0f
+            );
 
         const float structure =
             0.65f * peakiness +
@@ -100,129 +156,225 @@ inline std::vector<float> compute_channel_priority(
         float norm_prev = 0.0f;
         float norm_cur = 0.0f;
 
-        const size_t N =
-            std::min(cur.size(), prev.size());
+        float prev_energy = 0.0f;
+        float prev_peak = 0.0f;
 
-        for (size_t k = 0; k < N; ++k) {
-            corr += cur[k] * prev[k];
-            norm_prev += prev[k] * prev[k];
-            norm_cur += cur[k] * cur[k];
+        const size_t N = std::min(cur_size, prev_size);
+
+        for (size_t k = 0; k < prev_size; ++k) {
+            const float pv = prev[k];
+            const float ap = fabsf(pv);
+
+            prev_energy += pv * pv;
+            prev_peak = fmaxf(prev_peak, ap);
+
+            if (k < N) {
+                const float cv = cur[k];
+
+                corr += cv * pv;
+                norm_prev += pv * pv;
+                norm_cur += cv * cv;
+            }
         }
 
-        float predict =
-            corr /
-            (std::sqrt(norm_prev * norm_cur) + eps);
+        const float predict =
+            std::clamp(
+                corr / (sqrtf(norm_prev * norm_cur) + eps),
+                0.0f, 1.0f
+            );
 
-        predict =
-            std::clamp(predict, 0.0f, 1.0f);
+        const float l2 = band_sqrt;
 
-        float l2 = 0.0f;
-
-        for (float v : cur)
-            l2 += v * v;
-
-        l2 = std::sqrt(l2 + eps);
-
-        float sparsity =
-            (l1 * l1) /
-            (cur.size() * l2 * l2 + eps);
-
-        sparsity =
-            std::clamp(sparsity, 0.0f, 1.0f);
+        const float sparsity =
+            std::clamp(
+                (l1 * l1) /
+                ((float)cur_size * l2 * l2 + eps),
+                0.0f, 1.0f
+            );
 
         float inter_scale = 0.5f;
 
         if (i > 0 && i < band_count - 1) {
-
-            auto band_energy =
-                [&](int b) -> float
-            {
-                float e = 0.0f;
-
-                for (float v : coeffs[b])
-                    e += v * v;
-
-                return std::sqrt(e + eps);
-            };
-
-            const float e_prev =
-                band_energy(i - 1);
-
-            const float e_next =
-                band_energy(i + 1);
-
-            const float e_cur =
-                std::sqrt(abs_energy + eps);
+            const float e_prev = band_sqrt_e[i - 1];
+            const float e_next = band_sqrt_e[i + 1];
+            const float e_cur = band_sqrt_e[i];
 
             const float avg_neighbors =
                 0.5f * (e_prev + e_next);
 
             inter_scale =
                 1.0f -
-                std::fabs(e_cur - avg_neighbors) /
+                fabsf(e_cur - avg_neighbors) /
                 (avg_neighbors + eps);
 
             inter_scale =
                 std::clamp(inter_scale, 0.0f, 1.0f);
         }
 
-        const float cur_peak = max_v;
+        float tonality = 0.0f;
 
-        float prev_peak = 0.0f;
+        if (cur_size >= 16 && abs_energy > eps) {
 
-        for (float v : prev)
-            prev_peak =
-                std::max(prev_peak, std::fabs(v));
+            double s00 = 0.0;
+            double s01 = 0.0;
+            double s11 = 0.0;
+            double sy0 = 0.0;
+            double sy1 = 0.0;
+            double ar_energy = 0.0;
 
-        constexpr float PEAK_THRESHOLD = 0.01f;
+            const int count = (int)cur_size;
 
-        float transient = 0.0f;
+            for (int k = 2; k < count; ++k) {
+                const double a = cur[k - 1];
+                const double b = cur[k - 2];
+                const double y = cur[k];
 
-        if (cur_peak > PEAK_THRESHOLD &&
-            prev_peak > PEAK_THRESHOLD)
-        {
-            const float peak_ratio =
-                cur_peak / prev_peak;
+                s00 += a * a;
+                s01 += a * b;
+                s11 += b * b;
 
-            transient =
-                std::log2(peak_ratio + 1.0f);
+                sy0 += a * y;
+                sy1 += b * y;
 
-            transient =
-                std::clamp(
-                    transient,
-                    0.0f,
-                    4.0f
-                );
+                ar_energy += y * y;
+            }
+
+            const double reg =
+                ar_energy * 1e-6 / count;
+
+            s00 += reg;
+            s11 += reg;
+
+            const double det =
+                s00 * s11 - s01 * s01;
+
+            if (std::fabs(det) > 1e-20) {
+
+                const double a1 =
+                    (sy0 * s11 - sy1 * s01) / det;
+
+                const double a2 =
+                    (sy1 * s00 - sy0 * s01) / det;
+
+                double prediction_error = 0.0;
+
+                for (int k = 2; k < count; ++k) {
+
+                    const double predicted =
+                        a1 * cur[k - 1] +
+                        a2 * cur[k - 2];
+
+                    const double e =
+                        cur[k] - predicted;
+
+                    prediction_error += e * e;
+                }
+
+                const double raw_tonality =
+                    1.0 -
+                    prediction_error / (ar_energy + eps);
+
+                tonality =
+                    std::clamp(
+                        (float)raw_tonality,
+                        0.0f, 1.0f
+                    );
+            }
         }
+
+        const float cur_rms =
+            sqrtf(abs_energy /
+                (float)std::max<size_t>(cur_size, 1));
+
+        const float prev_rms =
+            sqrtf(prev_energy /
+                (float)std::max<size_t>(prev_size, 1));
+
+        const float noise_floor =
+            fmaxf(
+                global_sqrt_e /
+                sqrtf(
+                    (float)std::max<size_t>(
+                        1, cur_size * band_count
+                    )
+                ) * 0.015f,
+                1e-9f
+            );
+
+        const float rms_ratio =
+            (cur_rms + noise_floor) /
+            (prev_rms + noise_floor);
+
+        const float energy_attack =
+            std::clamp(
+                log2f(rms_ratio),
+                0.0f, 4.0f
+            );
+
+        const float peak_ratio =
+            (max_v + noise_floor) /
+            (prev_peak + noise_floor);
+
+        const float peak_attack =
+            std::clamp(
+                log2f(peak_ratio),
+                0.0f, 4.0f
+            );
+
+        const float cur_crest =
+            max_v / (cur_rms + noise_floor);
+
+        const float prev_crest =
+            prev_peak / (prev_rms + noise_floor);
+
+        const float crest_attack =
+            std::clamp(
+                log2f(
+                    (cur_crest + 1.0f) /
+                    (prev_crest + 1.0f)
+                ),
+                0.0f, 2.0f
+            );
+
+        float transient =
+            0.50f * energy_attack +
+            0.30f * peak_attack +
+            0.20f * crest_attack;
+
+        transient *= band_scale;
+
+        transient =
+            std::clamp(transient, 0.0f, 4.0f);
 
         float p_val =
             0.35f * predict +
             0.55f * sparsity +
             0.20f * structure +
             0.20f * inter_scale +
+            0.65f * tonality +
             transient;
 
         p_val *= freq_weight[i];
 
-        p_val =
-            std::tanh(1.3f * p_val);
+        if (use_tanh)
+            p_val = tanhf(1.3f * p_val);
 
         priority[i] = p_val;
     }
-
-    static thread_local std::vector<float> prev_priority;
 
     if (prev_priority.size() != priority.size())
         prev_priority = priority;
 
     for (int i = 0; i < band_count; ++i) {
         priority[i] =
-            0.70f * priority[i] +
-            0.30f * prev_priority[i];
+            (1.0f - smoothing) * priority[i] +
+            smoothing * prev_priority[i];
     }
 
     prev_priority = priority;
-    prev_coeffs = coeffs;
+
+    for (int i = 0; i < band_count; ++i)
+        prev_coeffs[i] = *bands[i];
 
     float sum = 0.0f;
 
@@ -233,7 +385,7 @@ inline std::vector<float> compute_channel_priority(
         std::fill(
             priority.begin(),
             priority.end(),
-            1.0f / band_count
+            1.0f / (float)band_count
         );
 
         return priority;
