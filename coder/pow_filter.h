@@ -12,7 +12,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-inline float powf(float x, float y) {
+inline float fast_powf(float x, float y) {
     if (x <= 0.0f) return 0.0f;
     return std::exp2f(y * std::log2f(x));
 }
@@ -25,51 +25,43 @@ public:
     static constexpr int PAD   = NFFT / 2;
 
     PowCodec(int num_channels, float gamma, float kbps_per_channel)
-       : num_channels_(num_channels), gamma_(gamma), 
-         kbps_per_channel_(kbps_per_channel),
-         channels_(num_channels), ch_out_(num_channels)
-     {
-         if (num_channels_ <= 0) throw std::runtime_error("PowCodec: bad channels");
-         if (std::fabs(gamma_ - 0.85f) > 1e-6f)
-             throw std::runtime_error("PowCodec: this optimized version requires gamma = 0.85");
-         
-         if (kbps_per_channel_ < 48.0f) {
-             max_mag_multiplier_ = 16.0f;
-         } else if (kbps_per_channel_ < 64.0f) {
-             max_mag_multiplier_ = 4.0f;
-         } else {
-             max_mag_multiplier_ = 1.0f;
-         }
+      : num_channels_(num_channels), gamma_(gamma), 
+        kbps_per_channel_(kbps_per_channel),
+        channels_(num_channels), ch_out_(num_channels)
+    {
+        if (num_channels_ <= 0) throw std::runtime_error("PowCodec: bad channels");
+        if (std::fabs(gamma_ - 0.85f) > 1e-6f)
+            throw std::runtime_error("PowCodec: this optimized version requires gamma = 0.85");
 
-         in_     = fftwf_alloc_real(NFFT);
-         out_c_  = fftwf_alloc_complex(NBINS);
-         in_c2r_ = fftwf_alloc_complex(NBINS);
-         out_    = fftwf_alloc_real(NFFT);
-         
-         if (!in_ || !out_c_ || !in_c2r_ || !out_) throw std::runtime_error("PowCodec: FFTW alloc failed");
-         
-         const char* wisdom_file = "fftw_wisdom.dat";
-         fftwf_import_wisdom_from_filename(wisdom_file);
-         r2c_ = fftwf_plan_dft_r2c_1d(NFFT, in_, out_c_, FFTW_MEASURE);
-         c2r_ = fftwf_plan_dft_c2r_1d(NFFT, in_c2r_, out_, FFTW_MEASURE);
-         
-         if (!r2c_ || !c2r_) throw std::runtime_error("PowCodec: FFTW plan failed");
-         fftwf_export_wisdom_to_filename(wisdom_file);
-         
-         win_.resize(NFFT);
-         win_sq_.resize(NFFT);
-         for (int i = 0; i < NFFT; ++i) {
-             float s = std::sin((float)M_PI * (float)i / (float)NFFT);
-             win_[i] = std::sqrt(std::sin((float)(M_PI / 2.0) * s * s));
-             win_sq_[i] = win_[i] * win_[i];
-         }
-         
-         for (auto& ch : channels_) {
-             ch.queue.reserve(1024 * 1024); 
-             ch.acc.reserve(1024 * 1024);
-             ch.wacc.reserve(1024 * 1024);
-         }
-     }
+        in_     = fftwf_alloc_real(NFFT);
+        out_c_  = fftwf_alloc_complex(NBINS);
+        in_c2r_ = fftwf_alloc_complex(NBINS);
+        out_    = fftwf_alloc_real(NFFT);
+        if (!in_ || !out_c_ || !in_c2r_ || !out_) throw std::runtime_error("PowCodec: FFTW alloc failed");
+
+        const char* wisdom_file = "fftw_wisdom.dat";
+        fftwf_import_wisdom_from_filename(wisdom_file);
+        
+        r2c_ = fftwf_plan_dft_r2c_1d(NFFT, in_, out_c_, FFTW_MEASURE);
+        c2r_ = fftwf_plan_dft_c2r_1d(NFFT, in_c2r_, out_, FFTW_MEASURE);
+        
+        if (!r2c_ || !c2r_) throw std::runtime_error("PowCodec: FFTW plan failed");
+        fftwf_export_wisdom_to_filename(wisdom_file);
+
+        win_.resize(NFFT);
+        win_sq_.resize(NFFT);
+        for (int i = 0; i < NFFT; ++i) {
+            float s = std::sin((float)M_PI * (float)i / (float)NFFT);
+            win_[i] = std::sqrt(std::sin((float)(M_PI / 2.0) * s * s));
+            win_sq_[i] = win_[i] * win_[i];
+        }
+        
+        for (auto& ch : channels_) {
+            ch.queue.reserve(1024 * 1024); 
+            ch.acc.reserve(1024 * 1024);
+            ch.wacc.reserve(1024 * 1024);
+        }
+    }
 
     ~PowCodec() {
         if (r2c_) fftwf_destroy_plan(r2c_);
@@ -83,6 +75,7 @@ public:
     void process(const float* in, size_t frames, std::vector<float>& out) {
         if (frames == 0) return;
         out.reserve(out.size() + frames * num_channels_);
+        
         for (int c = 0; c < num_channels_; ++c) {
             size_t old_size = channels_[c].queue.size();
             channels_[c].queue.resize(old_size + frames);
@@ -91,10 +84,12 @@ public:
             }
             channels_[c].total_in += frames;
         }
+
         for (int c = 0; c < num_channels_; ++c) {
             ch_out_[c].clear();
             processChannel(channels_[c], ch_out_[c], false);
         }
+
         const size_t n_out = ch_out_.empty() ? 0 : ch_out_[0].size();
         size_t out_old_size = out.size();
         out.resize(out_old_size + n_out * num_channels_);
@@ -110,6 +105,7 @@ public:
             ch_out_[c].clear();
             processChannel(channels_[c], ch_out_[c], true);
         }
+
         const size_t n_out = ch_out_.empty() ? 0 : ch_out_[0].size();
         size_t out_old_size = out.size();
         out.resize(out_old_size + n_out * num_channels_);
@@ -141,10 +137,9 @@ private:
     int num_channels_;
     float gamma_;
     float kbps_per_channel_; 
-    float max_mag_multiplier_ = 1.0f; 
-    
     std::vector<ChannelState> channels_;
     std::vector<std::vector<float>> ch_out_; 
+
     fftwf_plan r2c_{};
     fftwf_plan c2r_{};
     float* in_ = nullptr;
@@ -155,52 +150,43 @@ private:
     std::vector<float> win_sq_;
 
     void processFrameInPlace(float* frame) {
-        constexpr float EPS = 1e-20f;
-        constexpr float EPS_SQ = EPS * EPS;
-        constexpr float GAMMA = 0.85f;
-        constexpr float SCALE_EXPONENT = (GAMMA - 1.0f) * 0.5f;
-
-        for (int i = 0; i < NFFT; ++i)
-            in_[i] = frame[i] * win_[i];
+        for (int i = 0; i < NFFT; ++i) in_[i] = frame[i] * win_[i];
 
         fftwf_execute(r2c_);
 
-        float max_mag_sq = 0.0f;
-
+        alignas(32) float orig_mag[NBINS];
+        float max_mag = 0.0f;
         for (int i = 0; i < NBINS; ++i) {
             const float re = out_c_[i][0];
             const float im = out_c_[i][1];
-
-            const float mag_sq = re * re + im * im;
-
-            if (mag_sq > max_mag_sq)
-                max_mag_sq = mag_sq;
+            const float m = std::sqrt(re * re + im * im);
+            orig_mag[i] = m;
+            if (m > max_mag) max_mag = m;
         }
 
-        float max_mag = EPS;
+        if (kbps_per_channel_ < 64.0f) {
+            max_mag *= 4.0f;
+        }
 
-        if (max_mag_sq > EPS_SQ)
-            max_mag = std::sqrt(max_mag_sq);
+        alignas(32) float mag[NBINS];
+        std::memcpy(mag, orig_mag, sizeof(mag));
 
-        max_mag *= max_mag_multiplier_;
-
-        const float inv_max_sq = 1.0f / (max_mag * max_mag);
+        if (max_mag > 1e-20f) {
+            const float inv_max = 1.0f / max_mag;
+            constexpr float GAMMA = 0.85f;
+            
+            for (int i = 0; i < NBINS; ++i) {
+                float n = mag[i] * inv_max;
+                n = fast_powf(n, GAMMA); 
+                mag[i] = n * max_mag;
+            }
+        }
 
         for (int i = 0; i < NBINS; ++i) {
-            const float re = out_c_[i][0];
-            const float im = out_c_[i][1];
-
-            const float mag_sq = re * re + im * im;
-
-            if (mag_sq > EPS_SQ) {
-                const float normalized_sq = mag_sq * inv_max_sq;
-
-                const float scale = powf(
-                    normalized_sq, SCALE_EXPONENT
-                );
-
-                in_c2r_[i][0] = re * scale;
-                in_c2r_[i][1] = im * scale;
+            if (orig_mag[i] > 1e-20f) {
+                const float scale = mag[i] / orig_mag[i];
+                in_c2r_[i][0] = out_c_[i][0] * scale;
+                in_c2r_[i][1] = out_c_[i][1] * scale;
             } else {
                 in_c2r_[i][0] = 0.0f;
                 in_c2r_[i][1] = 0.0f;
@@ -209,68 +195,8 @@ private:
 
         fftwf_execute(c2r_);
 
-        constexpr float norm = 1.0f / static_cast<float>(NFFT);
-
-        for (int i = 0; i < NFFT; ++i)
-            frame[i] = out_[i] * norm * win_[i];
-    }
-
-    void processFrameInPlace1(float* frame) {
-        for (int i = 0; i < NFFT; ++i)
-            in_[i] = frame[i] * win_[i];
-
-        fftwf_execute(r2c_);
-
-        constexpr float EPS = 1e-20f;
-        constexpr float GAMMA = 0.85f;
-
-        float max_mag_sq = EPS * EPS;
-
-        for (int i = 0; i < NBINS; ++i) {
-            const float re = out_c_[i][0];
-            const float im = out_c_[i][1];
-
-            const float m2 = re * re + im * im;
-
-            if (m2 > max_mag_sq)
-                max_mag_sq = m2;
-        }
-
-        const float max_mag =
-            std::sqrt(max_mag_sq) * max_mag_multiplier_;
-
-        const float inv_max = 1.0f / max_mag;
-
-        for (int i = 0; i < NBINS; ++i) {
-            const float re = out_c_[i][0];
-            const float im = out_c_[i][1];
-
-            const float mag_sq = re * re + im * im;
-
-            if (mag_sq > EPS * EPS) {
-                const float orig_mag = std::sqrt(mag_sq);
-
-                const float normalized = orig_mag * inv_max;
-
-                const float shaped_mag =
-                    powf(normalized, GAMMA) * max_mag;
-
-                const float scale = shaped_mag / orig_mag;
-
-                in_c2r_[i][0] = re * scale;
-                in_c2r_[i][1] = im * scale;
-            } else {
-                in_c2r_[i][0] = 0.0f;
-                in_c2r_[i][1] = 0.0f;
-            }
-        }
-
-        fftwf_execute(c2r_);
-
-        constexpr float norm = 1.0f / static_cast<float>(NFFT);
-
-        for (int i = 0; i < NFFT; ++i)
-            frame[i] = out_[i] * norm * win_[i];
+        constexpr float norm = 1.0f / (float)NFFT;
+        for (int i = 0; i < NFFT; ++i) frame[i] = out_[i] * norm * win_[i];
     }
 
     void ensureAcc(ChannelState& cs, int64_t end_pos) {
@@ -325,16 +251,19 @@ private:
                 if (avail <= 0 && cs.next_frame >= input_end) break;
                 cs.queue.resize((size_t)(q_idx + NFFT), 0.0f);
             }
+
             alignas(32) float frame[NFFT];
             std::memcpy(frame, cs.queue.data() + q_idx, NFFT * sizeof(float));
+            
             processFrameInPlace(frame);
             
             ensureAcc(cs, cs.next_frame + NFFT);
-            
             const int64_t a_idx = cs.next_frame - cs.acc_start;
+            
             float* __restrict__ acc_ptr = cs.acc.data() + a_idx;
             float* __restrict__ wacc_ptr = cs.wacc.data() + a_idx;
             const float* __restrict__ win_ptr = win_sq_.data();
+            
             for (int i = 0; i < NFFT; ++i) {
                 acc_ptr[i] += frame[i];
                 wacc_ptr[i] += win_ptr[i];

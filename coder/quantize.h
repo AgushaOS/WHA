@@ -5,7 +5,6 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
-#include <iostream>
 
 inline float percentile85_abs(const std::vector<float>& arr) {
     if (arr.empty()) return 0.0f;
@@ -19,18 +18,13 @@ inline float percentile85_abs(const std::vector<float>& arr) {
     return tmp[idx];
 }
 
-inline float compute_powerlaw_deadzone(float step, float rms, float target_kbps) {
+inline float compute_powerlaw_deadzone(float step, float rms) {
     if (step < 1e-12f)
         return 0.0f;
 
     float energy_ratio = rms / step;
     float mult = 0.55f + 0.10f * std::log2f(1.0f + energy_ratio);
-
-    if (target_kbps <= 128) {
-        mult = std::clamp(mult, 0.50f, 0.75f);
-    } else {
-        mult = std::clamp(mult, 0.50f, 0.55f);
-    }
+    mult = std::clamp(mult, 0.50f, 0.70f);
 
     return mult * step;
 }
@@ -47,13 +41,11 @@ struct QuantResult {
     std::vector<std::vector<int32_t>> quantized_per_level;
 };
 
-TemporalMaskingState* tm_state = nullptr;
-
 inline QuantResult quantize_levels(
     const std::vector<std::vector<std::vector<float>>>& coeffs_channels,
     const std::vector<int>& bits_per_level,
     float target_kbps,
-    float true_num_channels)
+    TemporalMaskingState* tm_state = nullptr)
 {
     const int num_channels = static_cast<int>(coeffs_channels.size());
     const int band_count   = static_cast<int>(coeffs_channels[0].size());
@@ -68,11 +60,11 @@ inline QuantResult quantize_levels(
 
     float deadzone_scale = 1.0f;
 
-    if (target_kbps > 64.0f && target_kbps <= 128.0f) {
-        float t = (target_kbps - 96.0f) / (320.0f - 96.0f);
+    if (target_kbps > 192.0f) {
+        float t = (target_kbps - 192.0f) / (320.0f - 192.0f);
         t = std::clamp(t, 0.0f, 1.0f);
         deadzone_scale = 1.0f - std::pow(t, 1.5f);
-    } 
+    }
 
     deadzone_scale = std::clamp(deadzone_scale, 0.0f, 1.0f);
 
@@ -181,8 +173,7 @@ inline QuantResult quantize_levels(
             block_deadzones[b] =
                 compute_powerlaw_deadzone(
                     step,
-                    effective_rms,
-                    target_kbps
+                    effective_rms
                 ) * deadzone_scale;
         }
 
@@ -242,33 +233,17 @@ inline QuantResult quantize_levels(
             (bbits == 1)
                 ? ((sgn == 1) ? max_abs : -max_abs)
                 : max_abs;
-        
-        if (target_kbps / true_num_channels < 96.0f) {
-            scales[l] /= 16.0f;
-        }
 
         quantized_per_level[l] = std::move(quantized);
     }
 
-    for (auto x : quantized_per_level) {
-        bool f = 0, f2 = 1;
-        for (auto y : x) {
-            f |= (y != 0);
-        }
-
-        // for (auto y : x) {
-        //     if (std::abs(y) > 15) {
-        //         f2 = 0;
-        //     }
-        // }
-        
-        // if (f) {
-        //     for (auto y : x) {
-        //         std::cout << y << ' ';
-        //     }
-        // }
-        // std::cout << '\n';
-    }
+    // for (auto x : quantized_per_level) {
+    //     for (auto y : x) {
+    //         std::cout << y << ' ';
+    //     }
+    //     std::cout << " | ";
+    // }
+    // std::cout << '\n';
 
     return { std::move(scales), std::move(quantized_per_level) };
 }

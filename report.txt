@@ -1,0 +1,200 @@
+----------------------------------------------
+|            VIBECTOR ANALYSIS REPORT        |
+----------------------------------------------
+
+REPOSITORY STATISTICS
+---------------------
+Total Commits:         83
+Commit Pairs:          79
+Unique Authors:        3
+Time Span:             220926 minutes
+
+Lines of Code (Filtered - Used for Detection):
+  Additions:           136795 lines
+  Deletions:           9162 lines
+
+Lines of Code (Total - Including Excluded Files):
+  Additions:           136795 lines
+  Deletions:           9162 lines
+
+VELOCITY STATISTICS
+-------------------
+Average Velocity:   33.67 LOC/min
+Median Velocity:    0.05 LOC/min
+
+Velocity Percentiles:
+  50th:   0.05 LOC/min
+  75th:   0.16 LOC/min
+  90th:   1.54 LOC/min
+  95th:   9.84 LOC/min
+  99th:   648.09 LOC/min
+
+CONFIGURED THRESHOLDS
+---------------------
+Suspicious Additions:   500 lines (0 = disabled)
+Suspicious Deletions:   0 lines (0 = disabled)
+Max Additions/min:      100.00 additions/min (0 = disabled)
+Max Deletions/min:      0.00 deletions/min (0 = disabled)
+Min Time Delta:         0 seconds (0 = disabled)
+
+SUSPICIOUS COMMITS
+!!!!!!!!!!!!!!!!!!
+Found 12 suspicious commit(s):
+
+[1] Commit: b011a4b
+    Author:          AgushaOS <agushalinux@gmail.com>
+    Date:            2026-10-10T21:32:03+05:00
+    Additions:       52064 lines (filtered) / 52064 lines (total)
+    Deletions:       0 lines (filtered) / 0 lines (total)
+    Files Changed:   8 (filtered) / 8 (total)
+    Time Delta:      5543.9 minutes
+    Add Velocity:    9.39 additions/min
+    Del Velocity:    0.00 deletions/min
+    Message:         TEST review
+    Reasons:
+      - Suspicious commit size: 52064 additions (threshold: 500 lines)
+
+[2] Commit: 16ee546
+    Author:          AgushaOS <agushalinux@gmail.com>
+    Date:            2026-10-06T03:29:49+05:00
+    Additions:       1024 lines (filtered) / 1024 lines (total)
+    Deletions:       889 lines (filtered) / 889 lines (total)
+    Files Changed:   6 (filtered) / 6 (total)
+    Time Delta:      2834.7 minutes
+    Add Velocity:    0.36 additions/min
+    Del Velocity:    0.31 deletions/min
+    Message:         Massive update for speed and quality, and true bitrate ratio
+    Reasons:
+      - Suspicious commit size: 1024 additions (threshold: 500 lines)
+
+[3] Commit: 2dd6680
+    Author:          AgushaOS <agushalinux@gmail.com>
+    Date:            2026-09-26T18:01:16+05:00
+    Additions:       739 lines (filtered) / 739 lines (total)
+    Deletions:       428 lines (filtered) / 428 lines (total)
+    Files Changed:   7 (filtered) / 7 (total)
+    Time Delta:      5387.5 minutes
+    Add Velocity:    0.14 additions/min
+    Del Velocity:    0.08 deletions/min
+    Message:         Optimization + Quality Update
+    Reasons:
+      - Suspicious commit size: 739 additions (threshold: 500 lines)
+
+[4] Commit: 99c1d98
+    Author:          AgushaOS <agushalinux@gmail.com>
+    Date:            2026-09-14T01:55:20+05:00
+    Additions:       629 lines (filtered) / 629 lines (total)
+    Deletions:       61 lines (filtered) / 61 lines (total)
+    Files Changed:   11 (filtered) / 11 (total)
+    Time Delta:      15973.2 minutes
+    Add Velocity:    0.04 additions/min
+    Del Velocity:    0.00 deletions/min
+    Message:         Massive Update of Quality on all bitrates
+    Reasons:
+      - Suspicious commit size: 629 additions (threshold: 500 lines)
+
+[5] Commit: e2dba1f
+    Author:          AgushaOS <agushalinux@gmail.com>
+    Date:            2026-08-17T00:27:37+05:00
+    Additions:       2026 lines (filtered) / 2026 lines (total)
+    Deletions:       1081 lines (filtered) / 1081 lines (total)
+    Files Changed:   21 (filtered) / 21 (total)
+    Time Delta:      23120.0 minutes
+    Add Velocity:    0.09 additions/min
+    Del Velocity:    0.05 deletions/min
+    Message:         ULTRA-MASSIVE UPDATE
+    Reasons:
+      - Suspicious commit size: 2026 additions (threshold: 500 lines)
+
+[6] Commit: 2855f92
+    Author:          AgushaOS <agushalinux@gmail.com>
+    Date:            2026-07-19T04:34:17+05:00
+    Additions:       651 lines (filtered) / 651 lines (total)
+    Deletions:       359 lines (filtered) / 359 lines (total)
+    Files Changed:   7 (filtered) / 7 (total)
+    Time Delta:      3594.8 minutes
+    Add Velocity:    0.18 additions/min
+    Del Velocity:    0.10 deletions/min
+    Message:         Большое обновление качества
+    Reasons:
+      - Suspicious commit size: 651 additions (threshold: 500 lines)
+
+[7] Commit: 27fdd22
+    Author:          AgushaOS <agushalinux@gmail.com>
+    Date:            2026-05-21T21:48:14+05:00
+    Additions:       16297 lines (filtered) / 16297 lines (total)
+    Deletions:       392 lines (filtered) / 392 lines (total)
+    Files Changed:   19 (filtered) / 19 (total)
+    Time Delta:      6.7 minutes
+    Add Velocity:    2450.68 additions/min
+    Del Velocity:    58.95 deletions/min
+    Message:         Исходники кодера и декодера
+    Reasons:
+      - Suspicious commit size: 16297 additions (threshold: 500 lines)
+      - Addition velocity too high: 2450.7 additions/min (threshold: 100.0 additions/min)
+
+[8] Commit: 3efe1b8
+    Author:          AgushaOS <timvikos@bk.ru>
+    Date:            2026-10-07T20:33:32+03:00
+    Additions:       1250 lines (filtered) / 1250 lines (total)
+    Deletions:       860 lines (filtered) / 860 lines (total)
+    Files Changed:   12 (filtered) / 12 (total)
+    Time Delta:      10753.5 minutes
+    Add Velocity:    0.12 additions/min
+    Del Velocity:    0.08 deletions/min
+    Message:         Обновление качества, скорости �...
+    Reasons:
+      - Suspicious commit size: 1250 additions (threshold: 500 lines)
+
+[9] Commit: 27a4727
+    Author:          AgushaOS <timvikos@bk.ru>
+    Date:            2026-09-26T20:51:43+03:00
+    Additions:       738 lines (filtered) / 738 lines (total)
+    Deletions:       426 lines (filtered) / 426 lines (total)
+    Files Changed:   7 (filtered) / 7 (total)
+    Time Delta:      5011.0 minutes
+    Add Velocity:    0.15 additions/min
+    Del Velocity:    0.09 deletions/min
+    Message:         Optimization + Quality Update (#39)  * Изменение...
+    Reasons:
+      - Suspicious commit size: 738 additions (threshold: 500 lines)
+
+[10] Commit: 266f58f
+    Author:          AgushaOS <agushalinux@gmail.com>
+    Date:            2026-09-23T11:20:45+05:00
+    Additions:       52064 lines (filtered) / 52064 lines (total)
+    Deletions:       0 lines (filtered) / 0 lines (total)
+    Files Changed:   8 (filtered) / 8 (total)
+    Time Delta:      660.3 minutes
+    Add Velocity:    78.85 additions/min
+    Del Velocity:    0.00 deletions/min
+    Message:         Tests Transfer 2.0
+    Reasons:
+      - Suspicious commit size: 52064 additions (threshold: 500 lines)
+
+[11] Commit: c4fd7ee
+    Author:          AgushaOS <timvikos@bk.ru>
+    Date:            2026-09-14T00:04:09+03:00
+    Additions:       631 lines (filtered) / 631 lines (total)
+    Deletions:       63 lines (filtered) / 63 lines (total)
+    Files Changed:   11 (filtered) / 11 (total)
+    Time Delta:      15302.1 minutes
+    Add Velocity:    0.04 additions/min
+    Del Velocity:    0.00 deletions/min
+    Message:         Massive update of quality (#33)  * Изменение м�...
+    Reasons:
+      - Suspicious commit size: 631 additions (threshold: 500 lines)
+
+[12] Commit: 1ce2064
+    Author:          AgushaOS <timvikos@bk.ru>
+    Date:            2026-08-16T22:36:37+03:00
+    Additions:       2667 lines (filtered) / 2667 lines (total)
+    Deletions:       780 lines (filtered) / 780 lines (total)
+    Files Changed:   22 (filtered) / 22 (total)
+    Time Delta:      46563.7 minutes
+    Add Velocity:    0.06 additions/min
+    Del Velocity:    0.02 deletions/min
+    Message:         Мега обновление (#26)  * Изменение...
+    Reasons:
+      - Suspicious commit size: 2667 additions (threshold: 500 lines)
+
