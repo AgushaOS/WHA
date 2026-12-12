@@ -112,15 +112,22 @@ inline void apply_highfreq_attenuation(std::vector<float>& e0, std::vector<float
                                        int num_channels, bool has_transient)
 {
     const float kbps_per_channel = target_kbps / float(num_channels);
-    
+
     if (kbps_per_channel >= 48.0f)
         return;
 
+    float start_gain = 0.25f;
+    float end_gain   = 0.05f;
+
+
     size_t start;
     if (kbps_per_channel < 48.0f) {
-        start = (!has_transient || kbps_per_channel < 32)
-            ? 3 * e0.size() / 8
-            : 4 * e0.size() / 8;
+        start = 3 * e0.size() / 8;
+
+        if (has_transient) {
+            start_gain = 0.5;
+            end_gain = 0.25;
+        }
     } else {
         if (has_transient)
             return;
@@ -131,8 +138,6 @@ inline void apply_highfreq_attenuation(std::vector<float>& e0, std::vector<float
     if (start >= end)
         return;
 
-    const float start_gain = 0.25f;
-    const float end_gain   = 0.05f;
     const float denom      = float(end - start - 1);
 
     for (size_t i = start; i < end; ++i) {

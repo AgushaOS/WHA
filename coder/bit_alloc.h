@@ -208,6 +208,7 @@ inline DualAllocResult allocate_bits_dual(
         std::min(reservoir_max, reservoir + (total_bits_budget - used_bits)) :
         std::max(0, reservoir - (used_bits - total_bits_budget));
 
+
     return { bits0, bits1, used_bits, new_reservoir };
 }
 

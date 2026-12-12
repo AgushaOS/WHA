@@ -247,3 +247,4 @@ inline bool detect_strong_transient(const std::vector<float>& energy0,
 
     return high_ratio > 0.15f && bass_ratio < 0.65f;
 }
+

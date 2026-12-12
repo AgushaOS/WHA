@@ -54,6 +54,8 @@ inline SBREncodeResult sbr_analyze(
     result.shape_mask.assign(band_count, 0);
     result.sbr_end = sbr_end;
 
+    constexpr float eps = 1e-12f;
+
     float sum_by_pop[5];
 
     for (int p = 0; p <= 4; ++p)
@@ -71,8 +73,6 @@ inline SBREncodeResult sbr_analyze(
         }
     }
 
-    const float eps = 1e-12f;
-
     for (int i = 0; i < sbr_end; ++i) {
         if (active0[i])
             continue;
@@ -85,7 +85,9 @@ inline SBREncodeResult sbr_analyze(
         const int N = (int)orig.size();
         const int seg_size = N / 4;
 
-        float seg_max[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float seg_max[4] = {};
+        double seg_energy[4] = {};
+
         double sum_sq = 0.0;
         float max_abs = 0.0f;
 
@@ -96,10 +98,16 @@ inline SBREncodeResult sbr_analyze(
             for (int j = start; j < end; ++j) {
                 const float value = orig[j];
                 const float av = fabsf(value);
+                const double sq = (double)value * value;
 
-                sum_sq += static_cast<double>(value) * value;
-                if (av > max_abs) max_abs = av;
-                if (av > seg_max[s]) seg_max[s] = av;
+                sum_sq += sq;
+                seg_energy[s] += sq;
+
+                if (av > max_abs)
+                    max_abs = av;
+
+                if (av > seg_max[s])
+                    seg_max[s] = av;
             }
         }
 
@@ -129,23 +137,31 @@ inline SBREncodeResult sbr_analyze(
             }
         }
 
-        // std::cout << int64_t(best_mask) << '\n';
-
         result.shape_mask[i] = best_mask;
 
         const float rms =
-            sqrtf(static_cast<float>(sum_sq / N));
+            sqrtf((float)(sum_sq / N));
 
-        const float crest = max_abs / (rms + eps);
+        const float crest =
+            max_abs / (rms + eps);
 
-        result.noise_flag[i] = (crest < 3.5f);
+        double max_energy = 0.0;
+
+        for (int s = 0; s < 4; ++s) {
+            if (seg_energy[s] > max_energy)
+                max_energy = seg_energy[s];
+        }
+
+        const float concentration =
+            (float)(max_energy / (sum_sq + eps));
+
+        result.noise_flag[i] =
+            (concentration < 0.55f);
 
         const int sb = get_scale_bits_sbr(i, band_count);
 
         result.rms_idx[i] = sbr_rms_to_index(rms, sb);
-        // std::cout << result.rms_idx[i] << ' ';
     }
-    // std::cout << '\n';
 
     return result;
 }
