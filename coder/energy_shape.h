@@ -125,7 +125,7 @@ inline void apply_highfreq_attenuation(std::vector<float>& e0, std::vector<float
         start = 3 * e0.size() / 8;
 
         if (has_transient) {
-            if (target_kbps / float(num_channels) > 28) {
+            if (!(20 < target_kbps / float(num_channels) && target_kbps / float(num_channels) < 28)) {
                 start_gain = 0.5;
                 end_gain = 0.25;
             }
