@@ -160,7 +160,7 @@ inline void compute_is_parameters_from_statistics(
 {
     constexpr double eps = 1e-12;
     const size_t n = std::min(left.size(), right.size());
-    Y.assign(n, 0.0f);
+    Y.resize(n);
     r_out.fill(0.5f);
     inv_flags.fill(false);
 
@@ -169,8 +169,10 @@ inline void compute_is_parameters_from_statistics(
         const double eR = stats.segment_energy_right[segment];
         const double cross = stats.segment_cross[segment];
         const double total = eL + eR;
-        if (total < eps)
+        if (total < eps) {
+            std::fill(Y.begin() + start, Y.begin() + end, 0.0f);
             return;
+        }
 
         r_out[segment] = static_cast<float>(eR / total);
         if (eL >= eps && eR >= eps) {
@@ -360,57 +362,6 @@ inline bool use_mid_side(float El, float Er, float Em, float Es,
     return prod_ms < prod_lr * 0.95f;
 }
 
-inline bool use_mid_side(float El, float Er, float Em, float Es,
-                         bool enable_ms, float target_kbps,
-                         bool low_band)
-{
-    if (!enable_ms)
-        return false;
-
-    constexpr float eps = 1e-12f;
-
-    const float prod_lr = El * Er;
-    const float prod_ms = Em * Es;
-
-    const float side_mid = Es / (Em + eps);
-    const float gain = prod_lr / (prod_ms + eps);
-
-    if (low_band)
-    {
-        if (side_mid > 0.20f)
-            return false;
-
-        if (gain < 1.5f)
-            return false;
-
-        return true;
-    }
-
-    if (target_kbps < 64.0f)
-    {
-        if (Es > Em * 0.9f)
-            return false;
-
-        if (prod_ms > prod_lr * 1.05f)
-            return false;
-
-        return true;
-    }
-
-    const float min_e = std::min(El, Er);
-    const float max_e = std::max(El, Er);
-
-    const float energy_ratio = max_e / (min_e + eps);
-
-    if (energy_ratio > 4.0f)
-        return false;
-
-    if (Es > Em * 0.5f)
-        return false;
-
-    return prod_ms < prod_lr * 0.95f;
-}
-
 
 inline bool should_use_is_band(const std::vector<float>& left,
                                const std::vector<float>& right,
@@ -587,7 +538,6 @@ inline int32_t quantize_r_centered(float r, int bits) {
     int steps = (1 << (bits - 1)) - 1;
     float step_size = theta_center / steps;
     int32_t q = (int32_t)std::round((theta - theta_center) / step_size);
-    // std::cout << std::clamp(q, -steps, steps) << ' ';
     return std::clamp(q, -steps, steps);
 }
 

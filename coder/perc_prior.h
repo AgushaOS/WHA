@@ -3,8 +3,9 @@
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
+#include "simd_utils.h"
 
-inline std::vector<float> compute_channel_priority(
+inline void compute_channel_priority_into(
     const std::vector<const std::vector<float>*>& bands,
     std::vector<std::vector<float>>& prev_coeffs,
     const std::vector<int>& coeff_counts,
@@ -12,14 +13,17 @@ inline std::vector<float> compute_channel_priority(
     int sr,
     int level,
     bool is_side_channel,
-    float num_channels)
+    float num_channels,
+    std::vector<float>& priority)
 {
     constexpr float eps = 1e-12f;
 
     const int band_count = (int)bands.size();
 
-    if (band_count == 0)
-        return {};
+    if (band_count == 0) {
+        priority.clear();
+        return;
+    }
 
     if (prev_coeffs.size() != bands.size()) {
         prev_coeffs.resize(bands.size());
@@ -28,13 +32,13 @@ inline std::vector<float> compute_channel_priority(
             prev_coeffs[i] = *bands[i];
     }
 
-    static thread_local std::vector<float> priority;
     static thread_local std::vector<float> band_sqrt_e;
     static thread_local std::vector<float> band_energy;
     static thread_local std::vector<float> band_max;
     static thread_local std::vector<float> band_l1;
-    static thread_local std::vector<float> weight_original;
     static thread_local std::vector<float> freq_weight;
+    static thread_local int cached_fw_level = -1;
+    static thread_local int cached_fw_bands = -1;
     static thread_local std::vector<float> prev_priority;
 
     priority.resize(band_count);
@@ -52,7 +56,27 @@ inline std::vector<float> compute_channel_priority(
         float l1 = 0.0f;
         float max_v = 0.0f;
 
-        for (float v : band) {
+        const float* p = band.data();
+        const size_t n = band.size();
+        size_t k = 0;
+#ifdef WHA_AVX2
+        if (n >= 8) {
+            const __m256 sign = _mm256_set1_ps(-0.0f);
+            __m256 ve = _mm256_setzero_ps(), vl = ve, vm = ve;
+            for (; k + 8 <= n; k += 8) {
+                const __m256 v = _mm256_loadu_ps(p + k);
+                const __m256 a = _mm256_andnot_ps(sign, v);
+                ve = _mm256_fmadd_ps(v, v, ve);
+                vl = _mm256_add_ps(vl, a);
+                vm = _mm256_max_ps(vm, a);
+            }
+            e = simd::hsum(ve);
+            l1 = simd::hsum(vl);
+            max_v = simd::hmax(vm);
+        }
+#endif
+        for (; k < n; ++k) {
+            const float v = p[k];
             const float a = fabsf(v);
 
             e += v * v;
@@ -71,43 +95,26 @@ inline std::vector<float> compute_channel_priority(
     const float global_sqrt_e =
         sqrtf(global_energy + eps) + eps;
 
-    const int total_bands = 1 << level;
-
-    float exp2_tab[64];
-
-    {
+    if (cached_fw_level != level || cached_fw_bands != band_count) {
+        const int total_bands = 1 << level;
+        float exp2_tab[64];
         const int n = std::min(level, 63);
         const float half_level = 0.5f * (float)level;
-
         for (int p = 0; p <= n; ++p)
             exp2_tab[p] = exp2f(half_level - (float)p);
-    }
 
-    weight_original.resize(total_bands);
-
-    for (int i = 0; i < total_bands; ++i) {
-        const int pc = __builtin_popcount((unsigned)i);
-
-        weight_original[i] = (pc < 64)
-            ? exp2_tab[pc]
-            : exp2f(0.5f * (float)level - (float)pc);
-    }
-
-    freq_weight.resize(band_count);
-
-    std::fill(
-        freq_weight.begin(),
-        freq_weight.end(),
-        1.0f
-    );
-
-    const int freq_count = std::min(total_bands, band_count);
-
-    for (int i = 0; i < freq_count; ++i) {
-        const int old_index = i ^ (i >> 1);
-
-        if (old_index < total_bands)
-            freq_weight[i] = weight_original[old_index] * 0.75f;
+        freq_weight.assign(band_count, 1.0f);
+        const int freq_count = std::min(total_bands, band_count);
+        for (int i = 0; i < freq_count; ++i) {
+            const int old_index = i ^ (i >> 1);
+            if (old_index < total_bands) {
+                const int pc = __builtin_popcount((unsigned)old_index);
+                const float w = (pc < 64) ? exp2_tab[pc] : exp2f(half_level - (float)pc);
+                freq_weight[i] = w * 0.75f;
+            }
+        }
+        cached_fw_level = level;
+        cached_fw_bands = band_count;
     }
 
     const bool use_tanh =
@@ -161,7 +168,26 @@ inline std::vector<float> compute_channel_priority(
 
         const size_t N = std::min(cur_size, prev_size);
 
-        for (size_t k = 0; k < prev_size; ++k) {
+        size_t j = 0;
+#ifdef WHA_AVX2
+        if (N >= 8) {
+            const __m256 sign = _mm256_set1_ps(-0.0f);
+            __m256 vc = _mm256_setzero_ps(), vp = vc, vn = vc, vm = vc;
+            for (; j + 8 <= N; j += 8) {
+                const __m256 pv = _mm256_loadu_ps(prev.data() + j);
+                const __m256 cv = _mm256_loadu_ps(cur.data() + j);
+                vc = _mm256_fmadd_ps(cv, pv, vc);
+                vp = _mm256_fmadd_ps(pv, pv, vp);
+                vn = _mm256_fmadd_ps(cv, cv, vn);
+                vm = _mm256_max_ps(vm, _mm256_andnot_ps(sign, pv));
+            }
+            corr = simd::hsum(vc);
+            norm_prev = prev_energy = simd::hsum(vp);
+            norm_cur = simd::hsum(vn);
+            prev_peak = simd::hmax(vm);
+        }
+#endif
+        for (size_t k = j; k < prev_size; ++k) {
             const float pv = prev[k];
             const float ap = fabsf(pv);
 
@@ -224,7 +250,27 @@ inline std::vector<float> compute_channel_priority(
 
             const int count = (int)cur_size;
 
-            for (int k = 2; k < count; ++k) {
+            int k0 = 2;
+#ifdef WHA_AVX2
+            {
+                __m256d v00 = _mm256_setzero_pd(), v01 = v00, v11 = v00,
+                        vy0 = v00, vy1 = v00, ven = v00;
+                for (; k0 + 4 <= count; k0 += 4) {
+                    const __m256d a = _mm256_cvtps_pd(_mm_loadu_ps(cur.data() + k0 - 1));
+                    const __m256d b = _mm256_cvtps_pd(_mm_loadu_ps(cur.data() + k0 - 2));
+                    const __m256d y = _mm256_cvtps_pd(_mm_loadu_ps(cur.data() + k0));
+                    v00 = _mm256_fmadd_pd(a, a, v00);
+                    v01 = _mm256_fmadd_pd(a, b, v01);
+                    v11 = _mm256_fmadd_pd(b, b, v11);
+                    vy0 = _mm256_fmadd_pd(a, y, vy0);
+                    vy1 = _mm256_fmadd_pd(b, y, vy1);
+                    ven = _mm256_fmadd_pd(y, y, ven);
+                }
+                s00 = simd::hsum(v00); s01 = simd::hsum(v01); s11 = simd::hsum(v11);
+                sy0 = simd::hsum(vy0); sy1 = simd::hsum(vy1); ar_energy = simd::hsum(ven);
+            }
+#endif
+            for (int k = k0; k < count; ++k) {
                 const double a = cur[k - 1];
                 const double b = cur[k - 2];
                 const double y = cur[k];
@@ -239,6 +285,8 @@ inline std::vector<float> compute_channel_priority(
                 ar_energy += y * y;
             }
 
+            const double s00_raw = s00;
+            const double s11_raw = s11;
             const double reg =
                 ar_energy * 1e-6 / count;
 
@@ -256,19 +304,13 @@ inline std::vector<float> compute_channel_priority(
                 const double a2 =
                     (sy1 * s00 - sy0 * s01) / det;
 
-                double prediction_error = 0.0;
-
-                for (int k = 2; k < count; ++k) {
-
-                    const double predicted =
-                        a1 * cur[k - 1] +
-                        a2 * cur[k - 2];
-
-                    const double e =
-                        cur[k] - predicted;
-
-                    prediction_error += e * e;
-                }
+                const double prediction_error =
+                    ar_energy +
+                    a1 * a1 * s00_raw +
+                    a2 * a2 * s11_raw +
+                    2.0 * a1 * a2 * s01 -
+                    2.0 * a1 * sy0 -
+                    2.0 * a2 * sy1;
 
                 const double raw_tonality =
                     1.0 -
@@ -337,9 +379,9 @@ inline std::vector<float> compute_channel_priority(
             );
 
         float transient =
-            0.50f * energy_attack +
+            (0.50f * energy_attack +
             0.30f * peak_attack +
-            0.20f * crest_attack;
+            0.20f * crest_attack);
 
         transient *= band_scale;
 
@@ -387,9 +429,22 @@ inline std::vector<float> compute_channel_priority(
             priority.end(),
             1.0f / (float)band_count
         );
-
-        return priority;
     }
+}
 
+inline std::vector<float> compute_channel_priority(
+    const std::vector<const std::vector<float>*>& bands,
+    std::vector<std::vector<float>>& prev_coeffs,
+    const std::vector<int>& coeff_counts,
+    float target_kbps,
+    int sr,
+    int level,
+    bool is_side_channel,
+    float num_channels)
+{
+    std::vector<float> priority;
+    compute_channel_priority_into(bands, prev_coeffs, coeff_counts, target_kbps,
+                                  sr, level, is_side_channel, num_channels, priority);
     return priority;
 }
+

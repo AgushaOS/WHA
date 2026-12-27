@@ -1,225 +1,591 @@
+#pragma once
 #ifndef WAVELET_H
 #define WAVELET_H
 
-#include <vector>
-#include <cstring>
-#include <cmath>
 #include <algorithm>
+#include <cstddef>
+#include <cstring>
+#include <new>
 #include <stdexcept>
-#include <utility>
+#include <vector>
+#include <immintrin.h>
+
+#if !defined(__AVX2__) || !defined(__FMA__)
+#error "wavelet.h requires -mavx2 -mfma"
+#endif
 
 class DD64in {
+    template <class T>
+    struct Aligned {
+        using value_type = T;
+        Aligned() = default;
+        template <class U> Aligned(const Aligned<U>&) noexcept {}
+        T* allocate(std::size_t n) {
+            return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t{64}));
+        }
+        void deallocate(T* p, std::size_t) noexcept {
+            ::operator delete(p, std::align_val_t{64});
+        }
+        bool operator==(const Aligned&) const noexcept { return true; }
+    };
+    using Buffer = std::vector<float, Aligned<float>>;
+
 protected:
-    mutable std::vector<float> tmp;
+    static constexpr int TOP = 3;
+    static constexpr std::size_t LANES = 8;
+    static constexpr std::size_t PAD = 32;
+    static constexpr std::size_t EXT = 16;
 
-    void decompose_block(float* __restrict data, size_t N) const {
-        if (N < 2) return;
+    mutable Buffer tmp;
+    mutable Buffer lanes_;
+    mutable Buffer mid_;
 
-        const size_t even_len = (N + 1) >> 1;
-        const size_t odd_len  = N >> 1;
+    static constexpr float P[14] = {
+        0.6333929896f, -0.2026937455f, 0.1120319515f, -0.0706458837f,
+        0.0464082956f, -0.0305926260f, 0.0198271722f, -0.0124396123f,
+        0.0074606123f, -0.0042077112f, 0.0021943199f, -0.0010212525f,
+        0.0004063542f, -0.0001208700f };
+    static constexpr float U[16] = {
+        0.3169751763f, -0.1021596044f, 0.0572832972f, -0.0369332135f,
+        0.0250158701f, -0.0171695370f, 0.0117135635f, -0.0078447675f,
+        0.0051059602f, -0.0032005643f, 0.0019120184f, -0.0010755152f,
+        0.0005590849f, -0.0002605788f, 0.0001077368f, -0.0000289417f };
 
-        constexpr size_t EVEN_PADDING = 8;
-        constexpr size_t ODD_PADDING = 3;
-        const size_t required_size =
-            N + 2 * EVEN_PADDING + 2 * ODD_PADDING;
-        if (tmp.size() < required_size)
-            tmp.resize(required_size);
+#ifdef __AVX512F__
+    using Vec = __m512;
+    static Vec vload(const float* p) { return _mm512_loadu_ps(p); }
+    static void vstore(float* p, Vec v) { _mm512_storeu_ps(p, v); }
+    static Vec vset(float v) { return _mm512_set1_ps(v); }
+    static Vec vadd(Vec a, Vec b) { return _mm512_add_ps(a, b); }
+    static Vec vfmadd(Vec a, Vec b, Vec c) { return _mm512_fmadd_ps(a, b, c); }
+    static Vec vfnmadd(Vec a, Vec b, Vec c) { return _mm512_fnmadd_ps(a, b, c); }
+#else
+    using Vec = __m256;
+    static Vec vload(const float* p) { return _mm256_loadu_ps(p); }
+    static void vstore(float* p, Vec v) { _mm256_storeu_ps(p, v); }
+    static Vec vset(float v) { return _mm256_set1_ps(v); }
+    static Vec vadd(Vec a, Vec b) { return _mm256_add_ps(a, b); }
+    static Vec vfmadd(Vec a, Vec b, Vec c) { return _mm256_fmadd_ps(a, b, c); }
+    static Vec vfnmadd(Vec a, Vec b, Vec c) { return _mm256_fnmadd_ps(a, b, c); }
+#endif
+    static constexpr int W = sizeof(Vec) / sizeof(float);
 
-        float* __restrict even = tmp.data() + EVEN_PADDING;
-        float* __restrict odd =
-            tmp.data() + EVEN_PADDING + even_len + EVEN_PADDING + ODD_PADDING;
+    static __m256 load(const float* p) { return _mm256_loadu_ps(p); }
+    static void store(float* p, __m256 v) { _mm256_storeu_ps(p, v); }
 
-        for (size_t i = 0; i < even_len; ++i)
-            even[i] = data[i << 1];
+    static std::size_t reflect(std::ptrdiff_t i, std::size_t N) {
+        const std::ptrdiff_t period = 2 * (std::ptrdiff_t(N) - 1);
+        i %= period;
+        if (i < 0) i += period;
+        return std::size_t(i < std::ptrdiff_t(N) ? i : period - i);
+    }
 
-        for (size_t i = 0; i < odd_len; ++i)
-            odd[i] = data[(i << 1) + 1];
+    template <std::size_t S>
+    static void copy_sample(float* dst, const float* src) {
+        if constexpr (S == 1) *dst = *src;
+        else store(dst, load(src));
+    }
 
-        even[-1] = even[0];
-        even[-2] = even[1];
-        even[-3] = even[2];
-        even[-4] = even[3];
-        even[-5] = even[4];
-        even[-6] = even[5];
-        even[-7] = even[6];
-        even[-8] = even[7];
-
-        even[even_len]     = even[even_len - 1];
-        even[even_len + 1] = even[even_len - 2];
-        even[even_len + 2] = even[even_len - 3];
-        even[even_len + 3] = even[even_len - 4];
-        even[even_len + 4] = even[even_len - 5];
-        even[even_len + 5] = even[even_len - 6];
-        even[even_len + 6] = even[even_len - 7];
-        even[even_len + 7] = even[even_len - 8];
-
-        constexpr float C0 = -0.0000063926f;
-        constexpr float C1 =  0.0001106411f;
-        constexpr float C2 = -0.0009153038f;
-        constexpr float C3 =  0.0048477203f;
-        constexpr float C4 = -0.0186983496f;
-        constexpr float C5 =  0.0575909168f;
-        constexpr float C6 = -0.1599747688f;
-        constexpr float C7 =  0.6170455217f;
-
-        for (size_t i = 0; i < odd_len; ++i) {
-            float* __restrict p = even + i;
-
-            float pred =
-                C0 * (p[-7] + p[8]) +
-                C1 * (p[-6] + p[7]) +
-                C2 * (p[-5] + p[6]) +
-                C3 * (p[-4] + p[5]) +
-                C4 * (p[-3] + p[4]) +
-                C5 * (p[-2] + p[3]) +
-                C6 * (p[-1] + p[2]) +
-                C7 * (p[0]  + p[1]);
-
-            odd[i] -= pred;
+    template <std::size_t S>
+    static void extend(float* x, std::size_t len, std::size_t phase, std::size_t N) {
+        const std::ptrdiff_t ph = std::ptrdiff_t(phase), s = std::ptrdiff_t(S);
+        const std::ptrdiff_t n = std::ptrdiff_t(len), e = std::ptrdiff_t(EXT);
+        if (len > EXT) {
+            for (std::ptrdiff_t k = 1; k <= e; ++k) {
+                copy_sample<S>(x - k * s, x + (k - ph) * s);
+                copy_sample<S>(x + (n - 1 + k) * s, x + (n - k - ph) * s);
+            }
+        } else {
+            for (std::ptrdiff_t k = 1; k <= e; ++k) {
+                const std::ptrdiff_t l = -k, r = n - 1 + k;
+                copy_sample<S>(x + l * s, x + std::ptrdiff_t(reflect(2 * l + ph, N) >> 1) * s);
+                copy_sample<S>(x + r * s, x + std::ptrdiff_t(reflect(2 * r + ph, N) >> 1) * s);
+            }
         }
+    }
 
-        odd[-1] = odd[0];
-        odd[-2] = odd[1];
-        odd[-3] = odd[2];
+    static inline void extend_striped8(float* x, std::size_t M, std::size_t phase) {
+        const __m256i idx_l = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
+        const __m256i idx_r = _mm256_setr_epi32(1, 2, 3, 4, 5, 6, 7, 7);
+        const std::ptrdiff_t ph = std::ptrdiff_t(phase);
+        const std::ptrdiff_t m = std::ptrdiff_t(M);
+        for (std::ptrdiff_t k = 1; k <= std::ptrdiff_t(EXT); ++k) {
+            const __m256 prev_end = _mm256_load_ps(x + (m - k) * 8);
+            const __m256 shifted_l = _mm256_permutevar8x32_ps(prev_end, idx_l);
+            float* dst_l = x - k * 8;
+            _mm256_store_ps(dst_l, shifted_l);
+            const std::ptrdiff_t refl_l = k - ph;
+            dst_l[0] = (refl_l < m) ? x[refl_l * 8 + 0] : x[(refl_l - m) * 8 + 1];
 
-        odd[odd_len]     = odd[odd_len - 1];
-        odd[odd_len + 1] = odd[odd_len - 2];
-        odd[odd_len + 2] = odd[odd_len - 3];
-
-        constexpr float INV64 = 1.0f / 64.0f;
-
-        for (size_t i = 0; i < even_len; ++i) {
-            float* __restrict p = odd + i;
-
-            float upd =
-                ((p[-3] + p[2])
-                 - 6.0f  * (p[-2] + p[1])
-                 + 21.0f * (p[-1] + p[0])) * INV64;
-
-            even[i] += upd;
+            const __m256 next_beg = _mm256_load_ps(x + (k - 1) * 8);
+            const __m256 shifted_r = _mm256_permutevar8x32_ps(next_beg, idx_r);
+            float* dst_r = x + (m - 1 + k) * 8;
+            _mm256_store_ps(dst_r, shifted_r);
+            const std::ptrdiff_t refl_r = m - k - ph;
+            dst_r[7] = (refl_r >= 0) ? x[refl_r * 8 + 7] : x[(refl_r + m) * 8 + 6];
         }
+    }
 
-        std::memcpy(data, even, even_len * sizeof(float));
-        std::memcpy(data + even_len, odd, odd_len * sizeof(float));
+    template <int K, int FIRST, std::size_t S, bool ADD, int V>
+    static void fir_step(const float* src, float* dst, const float (&c)[K]) {
+        constexpr std::ptrdiff_t s = std::ptrdiff_t(S);
+        Vec acc[V];
+        #pragma GCC unroll 4
+        for (int v = 0; v < V; ++v) acc[v] = vload(dst + W * v);
+        #pragma GCC unroll 16
+        for (int k = 0; k < K; ++k) {
+            const Vec ck = vset(c[k]);
+            const float* a = src + (FIRST - k) * s;
+            const float* b = src + (FIRST + k + 1) * s;
+            #pragma GCC unroll 4
+            for (int v = 0; v < V; ++v) {
+                const Vec x = vadd(vload(a + W * v), vload(b + W * v));
+                if constexpr (ADD) acc[v] = vfmadd(ck, x, acc[v]);
+                else               acc[v] = vfnmadd(ck, x, acc[v]);
+            }
+        }
+        #pragma GCC unroll 4
+        for (int v = 0; v < V; ++v) vstore(dst + W * v, acc[v]);
+    }
+
+    template <int K, int FIRST, std::size_t S, bool ADD>
+    static void fir(const float* __restrict src, float* __restrict dst,
+                    std::size_t count, const float (&c)[K]) {
+        std::size_t o = 0;
+        for (; o + 4 * W <= count; o += 4 * W)
+            fir_step<K, FIRST, S, ADD, 4>(src + o, dst + o, c);
+        for (; o < count; o += W)
+            fir_step<K, FIRST, S, ADD, 1>(src + o, dst + o, c);
+    }
+
+    template <std::size_t S>
+    static void split(const float* __restrict in, float* __restrict even,
+                      float* __restrict odd, std::size_t half) {
+        std::size_t i = 0;
+        if constexpr (S == 1) {
+            for (; i + 8 <= half; i += 8) {
+                const __m256 a = load(in + 2 * i), b = load(in + 2 * i + 8);
+                const __m256 e = _mm256_shuffle_ps(a, b, 0x88);
+                const __m256 o = _mm256_shuffle_ps(a, b, 0xDD);
+                store(even + i, _mm256_castpd_ps(
+                    _mm256_permute4x64_pd(_mm256_castps_pd(e), 0xD8)));
+                store(odd + i, _mm256_castpd_ps(
+                    _mm256_permute4x64_pd(_mm256_castps_pd(o), 0xD8)));
+            }
+        }
+        for (; i < half; ++i) {
+            copy_sample<S>(even + i * S, in + 2 * i * S);
+            copy_sample<S>(odd + i * S, in + (2 * i + 1) * S);
+        }
+    }
+
+    template <std::size_t S>
+    static void merge(const float* __restrict even, const float* __restrict odd,
+                      float* __restrict out, std::size_t half) {
+        std::size_t i = 0;
+        if constexpr (S == 1) {
+            for (; i + 8 <= half; i += 8) {
+                const __m256 e = load(even + i), o = load(odd + i);
+                const __m256 lo = _mm256_unpacklo_ps(e, o);
+                const __m256 hi = _mm256_unpackhi_ps(e, o);
+                store(out + 2 * i,     _mm256_permute2f128_ps(lo, hi, 0x20));
+                store(out + 2 * i + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+            }
+        }
+        for (; i < half; ++i) {
+            copy_sample<S>(out + 2 * i * S, even + i * S);
+            copy_sample<S>(out + (2 * i + 1) * S, odd + i * S);
+        }
+    }
+
+    template <std::size_t S>
+    void buffers(std::size_t half, float*& even, float*& odd) const {
+        const std::size_t stride = (half + 2 * PAD) * S;
+        if (tmp.size() < 2 * stride) tmp.resize(2 * stride);
+        even = tmp.data() + PAD * S;
+        odd  = even + stride;
+    }
+
+    template <std::size_t S>
+    void decompose_block(float* data, std::size_t N) const {
+        const std::size_t half = N >> 1;
+        float *even, *odd;
+        buffers<S>(half, even, odd);
+        split<S>(data, even, odd, half);
+        extend<S>(even, half, 0, N);
+        fir<14, 0, S, false>(even, odd, half * S, P);
+        extend<S>(odd, half, 1, N);
+        fir<16, -1, S, true>(odd, even, half * S, U);
+        std::copy_n(even, half * S, data);
+        std::copy_n(odd, half * S, data + half * S);
+    }
+
+    template <std::size_t S>
+    void reconstruct_block(float* data, std::size_t N) const {
+        const std::size_t half = N >> 1;
+        float *even, *odd;
+        buffers<S>(half, even, odd);
+        std::copy_n(data, half * S, even);
+        std::copy_n(data + half * S, half * S, odd);
+        extend<S>(odd, half, 1, N);
+        fir<16, -1, S, false>(odd, even, half * S, U);
+        extend<S>(even, half, 0, N);
+        fir<14, 0, S, true>(even, odd, half * S, P);
+        merge<S>(even, odd, data, half);
+    }
+
+    static void transpose8(__m256 (&r)[8]) {
+        __m256 t[8], u[8];
+        for (int i = 0; i < 4; ++i) {
+            t[2 * i]     = _mm256_unpacklo_ps(r[2 * i], r[2 * i + 1]);
+            t[2 * i + 1] = _mm256_unpackhi_ps(r[2 * i], r[2 * i + 1]);
+        }
+        for (int i = 0; i < 2; ++i) {
+            u[4 * i]     = _mm256_shuffle_ps(t[4 * i],     t[4 * i + 2], 0x44);
+            u[4 * i + 1] = _mm256_shuffle_ps(t[4 * i],     t[4 * i + 2], 0xEE);
+            u[4 * i + 2] = _mm256_shuffle_ps(t[4 * i + 1], t[4 * i + 3], 0x44);
+            u[4 * i + 3] = _mm256_shuffle_ps(t[4 * i + 1], t[4 * i + 3], 0xEE);
+        }
+        for (int i = 0; i < 4; ++i) {
+            r[i]     = _mm256_permute2f128_ps(u[i], u[i + 4], 0x20);
+            r[i + 4] = _mm256_permute2f128_ps(u[i], u[i + 4], 0x31);
+        }
+    }
+
+    static void from_lanes(const float* in, float* const (&out)[8], std::size_t m) {
+        std::size_t t = 0;
+        for (; t + 8 <= m; t += 8) {
+            __m256 r[8];
+            for (int i = 0; i < 8; ++i) r[i] = load(in + (t + i) * 8);
+            transpose8(r);
+            for (int i = 0; i < 8; ++i) store(out[i] + t, r[i]);
+        }
+        for (; t < m; ++t)
+            for (int k = 0; k < 8; ++k) out[k][t] = in[t * 8 + k];
+    }
+
+    static void to_lanes(const float* in, float* out, std::size_t m) {
+        std::size_t t = 0;
+        for (; t + 8 <= m; t += 8) {
+            __m256 r[8];
+            for (int j = 0; j < 8; ++j) r[j] = load(in + j * m + t);
+            transpose8(r);
+            for (int i = 0; i < 8; ++i) store(out + (t + i) * 8, r[i]);
+        }
+        for (; t < m; ++t)
+            for (int j = 0; j < 8; ++j) out[t * 8 + j] = in[j * m + t];
+    }
+
+    static inline void split_to_striped8(const float* __restrict in,
+                                         float* __restrict s_even,
+                                         float* __restrict s_odd,
+                                         std::size_t M) {
+        const std::size_t stride = 2 * M;
+        for (std::size_t t = 0; t < M; t += 8) {
+            __m256 ev[8], od[8];
+            for (int j = 0; j < 8; ++j) {
+                const float* p = in + j * stride + 2 * t;
+                const __m256 a = _mm256_loadu_ps(p);
+                const __m256 b = _mm256_loadu_ps(p + 8);
+                const __m256 e = _mm256_shuffle_ps(a, b, 0x88);
+                const __m256 o = _mm256_shuffle_ps(a, b, 0xDD);
+                ev[j] = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(e), 0xD8));
+                od[j] = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(o), 0xD8));
+            }
+            transpose8(ev);
+            for (int i = 0; i < 8; ++i) _mm256_store_ps(s_even + (t + i) * 8, ev[i]);
+            transpose8(od);
+            for (int i = 0; i < 8; ++i) _mm256_store_ps(s_odd + (t + i) * 8, od[i]);
+        }
+    }
+
+    static inline void lift_striped8(float* __restrict s_even,
+                                     float* __restrict s_odd,
+                                     std::size_t M) {
+        extend_striped8(s_even, M, 0);
+        fir<14, 0, 8, false>(s_even, s_odd, M * 8, P);
+        extend_striped8(s_odd, M, 1);
+        fir<16, -1, 8, true>(s_odd, s_even, M * 8, U);
+    }
+
+    void decompose_striped_rec(const float* __restrict in_striped, std::size_t L, int depth,
+                               float* scratch, float* out_flat, std::size_t& out_offset) const {
+        if (depth == 0) {
+            float* ptrs[8];
+            for (int j = 0; j < 8; ++j) ptrs[j] = out_flat + out_offset + j * L;
+            from_lanes(in_striped, ptrs, L);
+            out_offset += 8 * L;
+            return;
+        }
+        const std::size_t M = L >> 1;
+        const std::size_t stride = (M + 2 * PAD) * 8;
+        float* s_even = scratch + PAD * 8;
+        float* s_odd  = s_even + stride;
+        for (std::size_t i = 0; i < M; ++i) {
+            _mm256_store_ps(s_even + i * 8, _mm256_load_ps(in_striped + (2 * i) * 8));
+            _mm256_store_ps(s_odd  + i * 8, _mm256_load_ps(in_striped + (2 * i + 1) * 8));
+        }
+        lift_striped8(s_even, s_odd, M);
+        float* next_scratch = scratch + 2 * stride;
+        decompose_striped_rec(s_even, M, depth - 1, next_scratch, out_flat, out_offset);
+        decompose_striped_rec(s_odd,  M, depth - 1, next_scratch, out_flat, out_offset);
+    }
+
+    static inline bool can_stripe_top(std::size_t N, int top) {
+        if (top <= 0 || N == 0) return false;
+        const std::size_t shift = static_cast<std::size_t>(top + 3);
+        const std::size_t m_min = N >> shift;
+        return (m_min >= EXT) && ((m_min & 7) == 0) && ((m_min << shift) == N);
+    }
+
+    void decompose_top_fast(const float* __restrict in, float* __restrict out,
+                            std::size_t N, int top) const {
+        if (!can_stripe_top(N, top)) {
+            if (in != out) std::memcpy(out, in, N * sizeof(float));
+            decompose_tree<1>(out, N, top);
+            return;
+        }
+        const std::size_t M0 = N >> 4;
+        const std::size_t need = (4 * M0 + std::size_t(top) * 4 * PAD + 64) * 8;
+        if (tmp.size() < need) tmp.resize(need);
+        const std::size_t stride0 = (M0 + 2 * PAD) * 8;
+        float* s_even = tmp.data() + PAD * 8;
+        float* s_odd  = s_even + stride0;
+        split_to_striped8(in, s_even, s_odd, M0);
+        lift_striped8(s_even, s_odd, M0);
+        float* next_scratch = tmp.data() + 2 * stride0;
+        std::size_t out_offset = 0;
+        decompose_striped_rec(s_even, M0, top - 1, next_scratch, out, out_offset);
+        decompose_striped_rec(s_odd,  M0, top - 1, next_scratch, out, out_offset);
+    }
+
+    template <class LeafFn>
+    void decompose_lanes_rec(const float* __restrict in, std::size_t n, int depth,
+                             float* scratch, std::size_t& sub_idx, LeafFn&& on_leaf) const {
+        if (depth == 0) {
+            on_leaf(in, sub_idx++);
+            return;
+        }
+        const std::size_t half = n >> 1;
+        const std::size_t stride = (half + 2 * PAD) * LANES;
+        float* even = scratch + PAD * LANES;
+        float* odd  = even + stride;
+        for (std::size_t i = 0; i < half; ++i) {
+            _mm256_store_ps(even + i * 8, _mm256_load_ps(in + (2 * i) * 8));
+            _mm256_store_ps(odd  + i * 8, _mm256_load_ps(in + (2 * i + 1) * 8));
+        }
+        extend<LANES>(even, half, 0, n);
+        fir<14, 0, LANES, false>(even, odd, half * LANES, P);
+        extend<LANES>(odd, half, 1, n);
+        fir<16, -1, LANES, true>(odd, even, half * LANES, U);
+        float* next_scratch = scratch + 2 * stride;
+        decompose_lanes_rec(even, half, depth - 1, next_scratch, sub_idx, on_leaf);
+        decompose_lanes_rec(odd,  half, depth - 1, next_scratch, sub_idx, on_leaf);
+    }
+
+    template <std::size_t S>
+    void decompose_tree(float* data, std::size_t n, int depth) const {
+        if (depth <= 0 || n == 0) return;
+        decompose_block<S>(data, n);
+        decompose_tree<S>(data, n >> 1, depth - 1);
+        decompose_tree<S>(data + (n >> 1) * S, n >> 1, depth - 1);
+    }
+
+    template <std::size_t S>
+    void reconstruct_tree(float* data, std::size_t n, int depth) const {
+        if (depth <= 0 || n == 0) return;
+        reconstruct_tree<S>(data, n >> 1, depth - 1);
+        reconstruct_tree<S>(data + (n >> 1) * S, n >> 1, depth - 1);
+        reconstruct_block<S>(data, n);
+    }
+
+    float* lanes(std::size_t N) const {
+        if (lanes_.size() < N) lanes_.resize(N);
+        return lanes_.data();
+    }
+
+    float* mid(std::size_t N) const {
+        if (mid_.size() < N) mid_.resize(N);
+        return mid_.data();
+    }
+
+    static void check(std::size_t N, int level) {
+        if (level < 0 || level >= 31 || N % (std::size_t(1) << level) != 0)
+            throw std::invalid_argument("size must be divisible by 2^level");
     }
 
 public:
-    std::vector<float>& wpt_decompose(std::vector<float>& signal, int level) {
-        const size_t N = signal.size();
-        float* __restrict data = signal.data();
-
-        for (int L = 0; L < level; ++L) {
-            size_t step = N >> L;
-            for (size_t offset = 0; offset < N; offset += step)
-                decompose_block(data + offset, step);
+    std::vector<float>& wpt_decompose(std::vector<float>& s, int level) {
+        const std::size_t N = s.size();
+        check(N, level);
+        const int top = std::min(level, TOP);
+        decompose_top_fast(s.data(), s.data(), N, top);
+        if (level > TOP && N) {
+            const std::size_t m = N / LANES;
+            const int bot = level - TOP;
+            const std::size_t size = N >> level;
+            float* x = lanes(N);
+            to_lanes(s.data(), x, m);
+            const std::size_t need = (2 * m + std::size_t(bot) * 4 * PAD + 64) * LANES;
+            if (tmp.size() < need) tmp.resize(need);
+            std::size_t sub_idx = 0;
+            decompose_lanes_rec(x, m, bot, tmp.data(), sub_idx,
+                [&](const float* leaf, std::size_t sub) {
+                    float* out[8];
+                    for (std::size_t j = 0; j < LANES; ++j)
+                        out[j] = s.data() + j * m + sub * size;
+                    from_lanes(leaf, out, size);
+                });
         }
-        return signal;
+        return s;
+    }
+
+    std::vector<float>& wpt_reconstruct(std::vector<float>& s, int level) {
+        const std::size_t N = s.size();
+        check(N, level);
+        if (level > TOP && N) {
+            const std::size_t m = N / LANES;
+            float* x = lanes(N);
+            to_lanes(s.data(), x, m);
+            reconstruct_tree<LANES>(x, m, level - TOP);
+            float* out[8];
+            for (int j = 0; j < 8; ++j) out[j] = s.data() + j * m;
+            from_lanes(x, out, m);
+        }
+        reconstruct_tree<1>(s.data(), N, std::min(level, TOP));
+        return s;
     }
 };
 
 class PWPT : public DD64in {
-private:
-    static inline float fast_pow_075(float x) {
-        float s = std::sqrt(x);
-        return s * std::sqrt(s);
-    }
-
-    std::vector<int> gray_permutation(int level) const {
-        const int n = 1 << level;
-        std::vector<int> perm(n);
-
-        for (int i = 0; i < n; ++i)
-            perm[i] = i ^ (i >> 1);
-
-        return perm;
-    }
-
 public:
+    void wpt_into(const float* signal, std::size_t N, int levels,
+                  std::vector<std::vector<float>>& tree)
+    {
+        check(N, levels);
+        const std::size_t bands = std::size_t(1) << levels;
+        const std::size_t size = N >> levels;
+        tree.resize(bands);
+        for (auto& b : tree) b.resize(size);
+        wpt_core_to_bands(signal, N, levels, tree);
+    }
+
+    void wpt_stereo_into(const float* interleaved, std::size_t N, int levels,
+                         std::vector<std::vector<float>>& left_tree,
+                         std::vector<std::vector<float>>& right_tree)
+    {
+        check(N, levels);
+        const std::size_t bands = std::size_t(1) << levels;
+        const std::size_t size = N >> levels;
+        left_tree.resize(bands);
+        right_tree.resize(bands);
+        for (std::size_t i = 0; i < bands; ++i) {
+            left_tree[i].resize(size);
+            right_tree[i].resize(size);
+        }
+        if (work_l_.size() < N) work_l_.resize(N);
+        if (work_r_.size() < N) work_r_.resize(N);
+        deinterleave2(interleaved, work_l_.data(), work_r_.data(), N);
+        wpt_core_to_bands(work_l_.data(), N, levels, left_tree);
+        wpt_core_to_bands(work_r_.data(), N, levels, right_tree);
+    }
+
     std::vector<std::vector<float>> wpt(
         const std::vector<float>& signal,
         int levels,
-        float bitrate,
-        int sr,
-        int channels)
+        float /*bitrate*/,
+        int /*sr*/,
+        int /*channels*/)
     {
-        return wpt_impl(signal, levels, bitrate, sr, channels);
+        std::vector<std::vector<float>> tree;
+        wpt_into(signal.data(), signal.size(), levels, tree);
+        return tree;
     }
 
     std::vector<std::vector<float>> wpt_interleaved(
         const std::vector<float>& signal,
         int channel,
         int levels,
-        float bitrate,
-        int sr,
+        float /*bitrate*/,
+        int /*sr*/,
         int channels)
     {
         if (channels <= 0 || channel < 0 || channel >= channels)
             throw std::invalid_argument("Invalid interleaved WPT channel");
-        const size_t sample_count = signal.size() / static_cast<size_t>(channels);
-        std::vector<float> data(sample_count);
-        for (size_t i = 0; i < sample_count; ++i)
-            data[i] = signal[i * static_cast<size_t>(channels) +
-                             static_cast<size_t>(channel)];
-        return wpt_impl(std::move(data), levels, bitrate, sr, channels);
+        const std::size_t step = static_cast<std::size_t>(channels);
+        const std::size_t n = signal.size() / step;
+        check(n, levels);
+        work_l_.resize(n);
+        const float* src = signal.data() + channel;
+        for (std::size_t i = 0; i < n; ++i)
+            work_l_[i] = src[i * step];
+        std::vector<std::vector<float>> tree;
+        wpt_into(work_l_.data(), n, levels, tree);
+        return tree;
     }
 
 private:
-    std::vector<std::vector<float>> wpt_impl(
-        std::vector<float> data,
-        int levels,
-        float bitrate,
-        int sr,
-        int channels)
-    {
-        wpt_decompose(data, levels);
+    std::vector<float> work_l_, work_r_;
 
-        const size_t N = data.size();
-        const int total_bands = 1 << levels;
-        const size_t band_size = N >> levels;
+    static inline void deinterleave2(const float* __restrict in,
+                                     float* __restrict l,
+                                     float* __restrict r,
+                                     std::size_t n) {
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            const __m256 a = _mm256_loadu_ps(in + 2 * i);
+            const __m256 b = _mm256_loadu_ps(in + 2 * i + 8);
+            const __m256 e = _mm256_shuffle_ps(a, b, 0x88);
+            const __m256 o = _mm256_shuffle_ps(a, b, 0xDD);
+            _mm256_storeu_ps(l + i, _mm256_castpd_ps(
+                _mm256_permute4x64_pd(_mm256_castps_pd(e), 0xD8)));
+            _mm256_storeu_ps(r + i, _mm256_castpd_ps(
+                _mm256_permute4x64_pd(_mm256_castps_pd(o), 0xD8)));
+        }
+        for (; i < n; ++i) {
+            l[i] = in[2 * i];
+            r[i] = in[2 * i + 1];
+        }
+    }
 
-        if (levels > 1) {
-            const auto perm = gray_permutation(levels);
+    static inline std::size_t inv_gray(std::size_t i) {
+        for (std::size_t g = i >> 1; g; g >>= 1) i ^= g;
+        return i;
+    }
 
-            std::vector<float> ordered(N);
+    void wpt_core_to_bands(const float* __restrict signal, std::size_t N, int levels,
+                           std::vector<std::vector<float>>& tree) {
+        const std::size_t bands = std::size_t(1) << levels;
+        const std::size_t size = N >> levels;
 
-            for (int i = 0; i < total_bands; ++i) {
-                const size_t src = static_cast<size_t>(perm[i]) * band_size;
-                const size_t dst = static_cast<size_t>(i) * band_size;
-
-                std::copy(
-                    data.begin() + src,
-                    data.begin() + src + band_size,
-                    ordered.begin() + dst
-                );
+        if (levels <= TOP || N == 0) {
+            float* m = mid(N);
+            decompose_top_fast(signal, m, N, levels);
+            for (std::size_t i = 0; i < bands; ++i) {
+                const float* p = m + (i ^ (i >> 1)) * size;
+                std::memcpy(tree[i].data(), p, size * sizeof(float));
             }
-
-            data.swap(ordered);
+            return;
         }
 
-        if (sr >= 44100) {
-            {
-                const int atten_start = total_bands * 14 / 16;
+        const std::size_t m = N / LANES;
+        const std::size_t subs = bands / LANES;
+        const int bot = levels - TOP;
+        float* mbuf = mid(N);
+        decompose_top_fast(signal, mbuf, N, TOP);
+        float* x = lanes(N);
+        to_lanes(mbuf, x, m);
 
-            for (int i = atten_start; i < total_bands; ++i) {
-                float* begin = data.data() + i * band_size;
-                float* end   = begin + band_size;
-
-                for (float* p = begin; p != end; ++p)
-                    *p *= 0.0f;
-            }
-            }
-        }
-
-        std::vector<std::vector<float>> tree(total_bands);
-
-        for (int i = 0; i < total_bands; ++i) {
-            tree[i].assign(
-                data.begin() + i * band_size,
-                data.begin() + (i + 1) * band_size
-            );
-        }
-
-        return tree;
+        const std::size_t need = (2 * m + std::size_t(bot) * 4 * PAD + 64) * LANES;
+        if (tmp.size() < need) tmp.resize(need);
+        std::size_t sub_idx = 0;
+        decompose_lanes_rec(x, m, bot, tmp.data(), sub_idx,
+            [&](const float* leaf, std::size_t sub) {
+                float* out[8];
+                for (std::size_t j = 0; j < LANES; ++j)
+                    out[j] = tree[inv_gray(j * subs + sub)].data();
+                from_lanes(leaf, out, size);
+            });
     }
 };
 

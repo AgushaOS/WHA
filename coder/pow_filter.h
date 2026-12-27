@@ -6,6 +6,8 @@
 #include <stdexcept>
 #include <cstring>
 #include <fftw3.h>
+#include <cfloat>
+#include "simd_utils.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -65,8 +67,8 @@ public:
          }
 
          for (auto& ch : channels_) {
-             ch.queue.reserve(1024 * 1024); 
-             ch.acc.reserve(1024 * 1024);
+             ch.queue.reserve(12288);
+             ch.acc.reserve(12288);
          }
      }
 
@@ -85,9 +87,8 @@ public:
         for (int c = 0; c < num_channels_; ++c) {
             size_t old_size = channels_[c].queue.size();
             channels_[c].queue.resize(old_size + frames);
-            for (size_t f = 0; f < frames; ++f) {
+            for (size_t f = 0; f < frames; ++f)
                 channels_[c].queue[old_size + f] = in[f * num_channels_ + c];
-            }
             channels_[c].total_in += frames;
         }
         for (auto& channel_out : ch_out_)
@@ -97,9 +98,8 @@ public:
         size_t out_old_size = out.size();
         out.resize(out_old_size + n_out * num_channels_);
         for (size_t f = 0; f < n_out; ++f) {
-            for (int c = 0; c < num_channels_; ++c) {
+            for (int c = 0; c < num_channels_; ++c)
                 out[out_old_size + f * num_channels_ + c] = ch_out_[c][f];
-            }
         }
     }
 
@@ -111,9 +111,8 @@ public:
         size_t out_old_size = out.size();
         out.resize(out_old_size + n_out * num_channels_);
         for (size_t f = 0; f < n_out; ++f) {
-            for (int c = 0; c < num_channels_; ++c) {
+            for (int c = 0; c < num_channels_; ++c)
                 out[out_old_size + f * num_channels_ + c] = ch_out_[c][f];
-            }
         }
     }
 
@@ -158,14 +157,30 @@ private:
             in_[i] = frame[i] * win_[i];
         fftwf_execute(r2c_);
 
+#ifdef WHA_AVX2
+        constexpr int VBINS = NBINS & ~7;
+        float* spec = reinterpret_cast<float*>(out_);
+        alignas(32) float mags[VBINS];   
+
+        __m256 vmax = _mm256_setzero_ps();
+        for (int i = 0; i < VBINS; i += 8) {
+            const __m256 a = _mm256_loadu_ps(spec + 2 * i);
+            const __m256 b = _mm256_loadu_ps(spec + 2 * i + 8);
+            const __m256 m = _mm256_hadd_ps(_mm256_mul_ps(a, a), _mm256_mul_ps(b, b));
+            _mm256_store_ps(mags + i, m);
+            vmax = _mm256_max_ps(vmax, m);
+        }
+        float max_mag_sq = simd::hmax(vmax);
+        for (int i = VBINS; i < NBINS; ++i)
+            max_mag_sq = std::max(max_mag_sq, out_[i][0] * out_[i][0] + out_[i][1] * out_[i][1]);
+#else
         float max_mag_sq = 0.0f;
         for (int i = 0; i < NBINS; ++i) {
             const float re = out_[i][0];
             const float im = out_[i][1];
-            const float mag_sq = re * re + im * im;
-            if (mag_sq > max_mag_sq)
-                max_mag_sq = mag_sq;
+            max_mag_sq = std::max(max_mag_sq, re * re + im * im);
         }
+#endif
 
         float max_mag = EPS;
         if (max_mag_sq > EPS_SQ)
@@ -173,19 +188,32 @@ private:
         max_mag *= max_mag_multiplier_;
         const float inv_max_sq = 1.0f / (max_mag * max_mag);
 
-        for (int i = 0; i < NBINS; ++i) {
+        int first = 0;
+#ifdef WHA_AVX2
+        const __m256 vinv = _mm256_set1_ps(inv_max_sq);
+        const __m256 vexp = _mm256_set1_ps(SCALE_EXPONENT);
+        const __m256 veps = _mm256_set1_ps(EPS_SQ);
+        const __m256 vmin = _mm256_set1_ps(FLT_MIN);
+        for (int i = 0; i < VBINS; i += 8) {
+            const __m256 m = _mm256_load_ps(mags + i);
+            const __m256 x = _mm256_max_ps(_mm256_mul_ps(m, vinv), vmin);
+            const __m256 scale = _mm256_and_ps(simd::pow_ps(x, vexp),
+                                               _mm256_cmp_ps(m, veps, _CMP_GT_OQ));
+            float* pa = spec + 2 * i;
+            float* pb = pa + 8;
+            _mm256_storeu_ps(pa, _mm256_mul_ps(_mm256_loadu_ps(pa), _mm256_unpacklo_ps(scale, scale)));
+            _mm256_storeu_ps(pb, _mm256_mul_ps(_mm256_loadu_ps(pb), _mm256_unpackhi_ps(scale, scale)));
+        }
+        first = VBINS;
+#endif
+        for (int i = first; i < NBINS; ++i) {
             const float re = out_[i][0];
             const float im = out_[i][1];
             const float mag_sq = re * re + im * im;
-            if (mag_sq > EPS_SQ) {
-                const float normalized_sq = mag_sq * inv_max_sq;
-                const float scale = powf(normalized_sq, SCALE_EXPONENT);
-                out_[i][0] = re * scale;
-                out_[i][1] = im * scale;
-            } else {
-                out_[i][0] = 0.0f;
-                out_[i][1] = 0.0f;
-            }
+            const float scale = mag_sq > EPS_SQ
+                ? powf(mag_sq * inv_max_sq, SCALE_EXPONENT) : 0.0f;
+            out_[i][0] = re * scale;
+            out_[i][1] = im * scale;
         }
         fftwf_execute(c2r_);
     }
@@ -197,26 +225,18 @@ private:
         cs.acc.resize(new_size, 0.0f);
     }
 
-    float overlapWeight(int64_t position) const {
-        const size_t phase = static_cast<size_t>(position % HOP);
-        if (position < HOP)
-            return win_sq_[phase];
-        return win_sq_[phase + HOP] + win_sq_[phase];
-    }
-
     void prepareChannel(ChannelState& cs, bool final) {
         if (!cs.seeded) {
             if (cs.queue.size() < (size_t)PAD + 1 && !final) return;
             const int have = (int)cs.queue.size();
-            std::vector<float> new_queue;
-            new_queue.reserve(PAD + have);
+            cs.queue.resize(static_cast<size_t>(PAD + have));
+            std::memmove(cs.queue.data() + PAD, cs.queue.data(), static_cast<size_t>(have) * sizeof(float));
             if (have >= PAD + 1) {
-                for (int i = 0; i < PAD; ++i) new_queue.push_back(cs.queue[PAD - i]); 
+                for (int i = 0; i < PAD; ++i)
+                    cs.queue[i] = cs.queue[PAD + PAD - i];
             } else {
-                for (int i = 0; i < PAD; ++i) new_queue.push_back(0.0f);
+                std::memset(cs.queue.data(), 0, static_cast<size_t>(PAD) * sizeof(float));
             }
-            for (int i = 0; i < have; ++i) new_queue.push_back(cs.queue[i]);
-            cs.queue = std::move(new_queue);
             cs.queue_start = 0;
             cs.next_frame = 0;
             cs.seeded = true;
@@ -224,16 +244,21 @@ private:
 
         if (final && !cs.tail_padded) {
             cs.tail_padded = true;
-            const int64_t real_end = (int64_t)PAD + cs.total_in;
-            if ((int64_t)cs.queue.size() < real_end) cs.queue.resize((size_t)real_end, 0.0f);
-            if (cs.total_in >= (int64_t)PAD + 2) {
-                for (int i = 0; i < PAD; ++i) {
-                    const int64_t idx = real_end - 2 - i;
-                    float v = (idx >= 0 && idx < (int64_t)cs.queue.size()) ? cs.queue[(size_t)idx] : 0.0f;
-                    cs.queue.push_back(v);
+            if (cs.queue_start == 0) {
+                const int64_t real_end = (int64_t)PAD + cs.total_in;
+                if ((int64_t)cs.queue.size() < real_end)
+                    cs.queue.resize((size_t)real_end, 0.0f);
+                if (cs.total_in >= (int64_t)PAD + 2) {
+                    for (int i = 0; i < PAD; ++i) {
+                        const int64_t idx = real_end - 2 - i;
+                        float v = (idx >= 0 && idx < (int64_t)cs.queue.size()) ? cs.queue[(size_t)idx] : 0.0f;
+                        cs.queue.push_back(v);
+                    }
+                } else {
+                    cs.queue.resize(cs.queue.size() + (size_t)PAD, 0.0f);
                 }
             } else {
-                cs.queue.resize(cs.queue.size() + (size_t)PAD, 0.0f);
+                cs.queue.resize(cs.queue.size() + (size_t)NFFT + (size_t)PAD, 0.0f);
             }
         }
     }
@@ -317,34 +342,53 @@ private:
             const size_t output_start = out.size();
             const size_t output_count = static_cast<size_t>(emit_end - emit_start);
             out.resize(output_start + output_count);
-            size_t output_idx = output_start;
-            for (int64_t p = emit_start; p < emit_end; ++p) {
-                const int64_t idx = p - cs.acc_start;
-                out[output_idx++] =
-                    cs.acc[static_cast<size_t>(idx)] / overlapWeight(p);
+            float* dst = out.data() + output_start;
+            for (int64_t p = emit_start; p < emit_end; ) {
+                const int64_t phase = p % HOP;
+                const int64_t n = std::min<int64_t>(HOP - phase, emit_end - p);
+                const float* src = cs.acc.data() + (p - cs.acc_start);
+                const float* w0 = win_sq_.data() + phase;
+                if (p < HOP) {
+                    for (int64_t i = 0; i < n; ++i) dst[i] = src[i] / w0[i];
+                } else {
+                    for (int64_t i = 0; i < n; ++i) dst[i] = src[i] / (w0[HOP + i] + w0[i]);
+                }
+                dst += n;
+                p += n;
             }
             cs.emitted = emit_end;
 
             int64_t q_drop = cs.next_frame - cs.queue_start;
-            if (q_drop > 4096 && q_drop < static_cast<int64_t>(cs.queue.size())) {
-                const size_t drop = static_cast<size_t>(q_drop);
-                const size_t remaining = cs.queue.size() - drop;
-                std::memmove(cs.queue.data(), cs.queue.data() + drop,
-                             remaining * sizeof(float));
-                cs.queue.resize(remaining);
-                cs.queue_start += static_cast<int64_t>(drop);
+            if (q_drop >= 2048) {
+                if (q_drop < static_cast<int64_t>(cs.queue.size())) {
+                    const size_t drop = static_cast<size_t>(q_drop);
+                    const size_t remaining = cs.queue.size() - drop;
+                    std::memmove(cs.queue.data(), cs.queue.data() + drop,
+                                 remaining * sizeof(float));
+                    cs.queue.resize(remaining);
+                    cs.queue_start += static_cast<int64_t>(drop);
+                } else {
+                    cs.queue_start += static_cast<int64_t>(cs.queue.size());
+                    cs.queue.clear();
+                }
             }
 
             const int64_t a_drop = cs.emitted - cs.acc_start;
-            if (a_drop > 4096 && a_drop < static_cast<int64_t>(cs.acc.size())) {
-                const size_t drop = static_cast<size_t>(a_drop);
-                const size_t remaining = cs.acc.size() - drop;
-                std::memmove(cs.acc.data(), cs.acc.data() + drop,
-                             remaining * sizeof(float));
-                cs.acc.resize(remaining);
-                cs.acc_start += static_cast<int64_t>(drop);
+            if (a_drop >= 2048) {
+                if (a_drop < static_cast<int64_t>(cs.acc.size())) {
+                    const size_t drop = static_cast<size_t>(a_drop);
+                    const size_t remaining = cs.acc.size() - drop;
+                    std::memmove(cs.acc.data(), cs.acc.data() + drop,
+                                 remaining * sizeof(float));
+                    cs.acc.resize(remaining);
+                    cs.acc_start += static_cast<int64_t>(drop);
+                } else {
+                    cs.acc_start += static_cast<int64_t>(cs.acc.size());
+                    cs.acc.clear();
+                }
             }
         }
     }
 
 };
+

@@ -13,7 +13,7 @@ struct DualAllocResult {
     int new_reservoir;
 };
 
-inline DualAllocResult allocate_bits_dual(
+inline void allocate_bits_dual_into(
     const std::vector<float>& priority0,
     const std::vector<float>& priority1,
     const std::vector<int>& coeff_counts,
@@ -25,7 +25,11 @@ inline DualAllocResult allocate_bits_dual(
     int reservoir,
     int reservoir_max,
     float target_kbps,
-    bool stereo)
+    bool stereo,
+    std::vector<int>& bits0,
+    std::vector<int>& bits1,
+    int& used_bits_out,
+    int& new_reservoir_out)
 {
     const int n = static_cast<int>(priority0.size());
     const float eps = 1e-12f;
@@ -34,7 +38,7 @@ inline DualAllocResult allocate_bits_dual(
         x = 8;
     }
 
-    static thread_local std::vector<int> bits0, bits1, max_b, active;
+    static thread_local std::vector<int> max_b, active, sort_idx;
     static thread_local std::vector<float> s2_0, s2_1, factor0, factor1, global_score;
     static thread_local std::vector<float> sqrt_coeff_count;
     bits0.assign(min_bits_in.begin(), min_bits_in.end());
@@ -46,11 +50,16 @@ inline DualAllocResult allocate_bits_dual(
     sqrt_coeff_count.resize(n);
     active.assign(n, 1);
 
-    if (target_kbps / (stereo ? 2 : 1 ) >= 24.0f) {
-        for (int64_t i = 0; i < energy0.size() * 4 / 16; i++) {
+        for (int64_t i = 0; i < energy0.size() * (target_kbps / (stereo ? 2 : 1) >= 24.0f ? 4 : 1) / 16; i++) {
             bits0[i] = 2;
         }
-    }
+        if (stereo) {
+            for (int64_t i = 0; i < energy0.size() * 1 / 16; i++) {
+                if (energy1[i] >= energy0[i] * 0.01) {
+                    bits1[i] = 2;
+                }
+            }
+        }
 
     if (target_kbps / (stereo ? 2 : 1) <= 96.0f) {
         for (int64_t i = energy0.size() * 13 / 16; i < energy0.size(); i++) {
@@ -127,13 +136,13 @@ inline DualAllocResult allocate_bits_dual(
     if (bits_per_coeff < 3.0f) target_active = std::max(1, (int)(n * 0.30f));
 
     if (target_active < n) {
-        std::vector<int> idx(n);
-        for (int i = 0; i < n; i++) idx[i] = i;
-        std::sort(idx.begin(), idx.end(), [&](int a, int b) { return global_score[a] > global_score[b]; });
+        sort_idx.resize(n);
+        for (int i = 0; i < n; i++) sort_idx[i] = i;
+        std::sort(sort_idx.begin(), sort_idx.end(), [&](int a, int b) { return global_score[a] > global_score[b]; });
         for (int i = target_active; i < n; i++) {
-            active[idx[i]] = 0;
-            bits0[idx[i]] = 0;
-            bits1[idx[i]] = 0;
+            active[sort_idx[i]] = 0;
+            bits0[sort_idx[i]] = 0;
+            bits1[sort_idx[i]] = 0;
         }
     }
 
@@ -197,10 +206,12 @@ inline DualAllocResult allocate_bits_dual(
     if (used_bits > total_bits_budget) {
         for (int i = 0; i < n; i++) {
             while (used_bits > total_bits_budget) {
-                if (bits0[i] > min_bits_in[i] && bits0[i] > 2) { bits0[i]--; used_bits -= coeff_counts[i]; }
+                bool reduced = false;
+                if (bits0[i] > min_bits_in[i] && bits0[i] > 2) { bits0[i]--; used_bits -= coeff_counts[i]; reduced = true; }
                 if (used_bits <= total_bits_budget) break;
-                if (bits1[i] > min_bits_in[i] && bits1[i] > 2) { bits1[i]--; used_bits -= coeff_counts[i]; }
+                if (bits1[i] > min_bits_in[i] && bits1[i] > 2) { bits1[i]--; used_bits -= coeff_counts[i]; reduced = true; }
                 if (used_bits <= total_bits_budget) break;
+                if (!reduced) break;  
             }
         }
     }
@@ -209,7 +220,30 @@ inline DualAllocResult allocate_bits_dual(
         std::max(0, reservoir - (used_bits - total_bits_budget));
 
 
-    return { bits0, bits1, used_bits, new_reservoir };
+    used_bits_out = used_bits;
+    new_reservoir_out = new_reservoir;
+}
+
+inline DualAllocResult allocate_bits_dual(
+    const std::vector<float>& priority0,
+    const std::vector<float>& priority1,
+    const std::vector<int>& coeff_counts,
+    int total_bits_budget,
+    std::vector<int>& min_bits_in,
+    std::vector<int>& max_bits_in,
+    const std::vector<float>& energy0,
+    const std::vector<float>& energy1,
+    int reservoir,
+    int reservoir_max,
+    float target_kbps,
+    bool stereo)
+{
+    DualAllocResult res;
+    allocate_bits_dual_into(priority0, priority1, coeff_counts, total_bits_budget,
+                            min_bits_in, max_bits_in, energy0, energy1,
+                            reservoir, reservoir_max, target_kbps, stereo,
+                            res.bits0, res.bits1, res.used_bits, res.new_reservoir);
+    return res;
 }
 
 #endif // BIT_ALLOC_H

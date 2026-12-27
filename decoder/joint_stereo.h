@@ -231,7 +231,6 @@ inline void apply_is_inplace(std::vector<float>& Y_and_left,
         float gl = std::sqrt(1.0f - r);
         float gr = std::sqrt(r);
         bool local_inv = inv_flags[0];
-        // local_inv = 0;
         float gr_signed = local_inv ? -gr : gr;
         for (size_t i = 0; i < n; ++i) {
             float y = Y_and_left[i];
