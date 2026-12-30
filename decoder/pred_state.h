@@ -45,7 +45,6 @@ struct ModeState {
     std::vector<uint8_t>  prev_is_valid;
     std::vector<uint32_t> is_bi;
 
-    // Causal fixed-point EMA state for lossless CABAC IS prediction
     std::vector<int16_t>  is_ema_r_x16;
     std::vector<uint16_t> is_ema_var_x16;
     std::vector<uint16_t> is_ema_inv_x256;
