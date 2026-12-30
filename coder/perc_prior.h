@@ -5,6 +5,12 @@
 #include <cstdint>
 #include "simd_utils.h"
 
+struct PercPriorState {
+    std::vector<std::vector<float>> prev_coeffs;
+    std::vector<float> prev_priority;
+    std::vector<uint8_t> prev_band_tag;
+};
+
 inline void compute_channel_priority_into(
     const std::vector<const std::vector<float>*>& bands,
     std::vector<std::vector<float>>& prev_coeffs,
@@ -14,7 +20,10 @@ inline void compute_channel_priority_into(
     int level,
     bool is_side_channel,
     float num_channels,
-    std::vector<float>& priority)
+    std::vector<float>& priority,
+    std::vector<float>* prev_priority_state = nullptr,
+    const std::vector<uint8_t>* band_tags = nullptr,
+    std::vector<uint8_t>* prev_band_tags = nullptr)
 {
     constexpr float eps = 1e-12f;
 
@@ -25,9 +34,9 @@ inline void compute_channel_priority_into(
         return;
     }
 
-    if (prev_coeffs.size() != bands.size()) {
+    const bool reset_all = (prev_coeffs.size() != bands.size());
+    if (reset_all) {
         prev_coeffs.resize(bands.size());
-
         for (int i = 0; i < band_count; ++i)
             prev_coeffs[i] = *bands[i];
     }
@@ -39,7 +48,23 @@ inline void compute_channel_priority_into(
     static thread_local std::vector<float> freq_weight;
     static thread_local int cached_fw_level = -1;
     static thread_local int cached_fw_bands = -1;
-    static thread_local std::vector<float> prev_priority;
+    static thread_local std::vector<float> fallback_prev_priority[2];
+
+    std::vector<float>& prev_priority = prev_priority_state
+        ? *prev_priority_state
+        : fallback_prev_priority[is_side_channel ? 1 : 0];
+
+    const bool has_tags = (band_tags != nullptr && prev_band_tags != nullptr &&
+                           (int)band_tags->size() == band_count);
+    if (has_tags && (int)prev_band_tags->size() != band_count)
+        *prev_band_tags = *band_tags;
+
+    if (has_tags && !reset_all) {
+        for (int i = 0; i < band_count; ++i) {
+            if ((*band_tags)[i] != (*prev_band_tags)[i])
+                prev_coeffs[i] = *bands[i];
+        }
+    }
 
     priority.resize(band_count);
     band_sqrt_e.resize(band_count);
@@ -95,13 +120,15 @@ inline void compute_channel_priority_into(
     const float global_sqrt_e =
         sqrtf(global_energy + eps) + eps;
 
-    if (cached_fw_level != level || cached_fw_bands != band_count) {
+        if (cached_fw_level != level || cached_fw_bands != band_count) {
+        constexpr float K_S = 1.39041770f;
+        constexpr float K_D = 0.72706980f;
+
         const int total_bands = 1 << level;
-        float exp2_tab[64];
+        float norm_tab[64];
         const int n = std::min(level, 63);
-        const float half_level = 0.5f * (float)level;
         for (int p = 0; p <= n; ++p)
-            exp2_tab[p] = exp2f(half_level - (float)p);
+            norm_tab[p] = powf(K_S, (float)(level - p)) * powf(K_D, (float)p);
 
         freq_weight.assign(band_count, 1.0f);
         const int freq_count = std::min(total_bands, band_count);
@@ -109,13 +136,16 @@ inline void compute_channel_priority_into(
             const int old_index = i ^ (i >> 1);
             if (old_index < total_bands) {
                 const int pc = __builtin_popcount((unsigned)old_index);
-                const float w = (pc < 64) ? exp2_tab[pc] : exp2f(half_level - (float)pc);
+                const float w = (pc < 64)
+                    ? norm_tab[pc]
+                    : (powf(K_S, (float)(level - pc)) * powf(K_D, (float)pc));
                 freq_weight[i] = w * 0.75f;
             }
         }
         cached_fw_level = level;
         cached_fw_bands = band_count;
     }
+
 
     const bool use_tanh =
         (target_kbps / fmaxf(num_channels, 1.0f) >= 40.0f);
@@ -408,12 +438,16 @@ inline void compute_channel_priority_into(
         prev_priority = priority;
 
     for (int i = 0; i < band_count; ++i) {
+        if (has_tags && (*band_tags)[i] != (*prev_band_tags)[i])
+            continue;
         priority[i] =
             (1.0f - smoothing) * priority[i] +
             smoothing * prev_priority[i];
     }
 
     prev_priority = priority;
+    if (has_tags)
+        *prev_band_tags = *band_tags;
 
     for (int i = 0; i < band_count; ++i)
         prev_coeffs[i] = *bands[i];

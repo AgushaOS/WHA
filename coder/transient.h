@@ -24,7 +24,7 @@ inline bool detect_transient_block_stereo(
     constexpr float INV_SQRT2 = 0.70710678118f;
     constexpr float EPSILON = 1e-12f;
 
-    constexpr float PEAK_THRESHOLD = 28.0f;
+    constexpr float PEAK_THRESHOLD = 20.0f;
     constexpr float BASS_DOMINANCE_THRESHOLD = 3.0f;
     constexpr float HF_TRANSIENT_THRESHOLD = 1.75f;
 
@@ -41,12 +41,14 @@ inline bool detect_transient_block_stereo(
 
         float total_energy = 0.0f;
 
-        for (int i = 0; i < N; ++i) {
-            const float x = block[i * num_channels + channel];
-
-            approx[i] = x;
-            total_energy += x * x;
+        const float* __restrict src = block.data() + channel;
+        if (num_channels == 2) {
+            for (int i = 0; i < N; ++i) approx[i] = src[2 * i];
+        } else {
+            for (int i = 0; i < N; ++i) approx[i] = src[i * num_channels];
         }
+        for (int i = 0; i < N && total_energy < 1e-10f; ++i)
+            total_energy += approx[i] * approx[i];
 
         if (total_energy < 1e-10f)
             return false;
@@ -143,20 +145,16 @@ inline bool detect_transient_block_stereo(
 
         float hf_window_energy[HF_WINDOWS] = {};
 
-        for (int i = 0; i < hf_count; ++i) {
-            const int window = (i * HF_WINDOWS) / hf_count;
-
-            const float x0 = block[
-                (2 * i) * num_channels + channel
-            ];
-
-            const float x1 = block[
-                (2 * i + 1) * num_channels + channel
-            ];
-
-            const float d = (x0 - x1) * INV_SQRT2;
-
-            hf_window_energy[window] += d * d;
+        for (int window = 0, i = 0; window < HF_WINDOWS; ++window) {
+            const int end = ((window + 1) * hf_count + HF_WINDOWS - 1) / HF_WINDOWS;
+            float e = 0.0f;
+            for (; i < end; ++i) {
+                const float x0 = src[(2 * i) * num_channels];
+                const float x1 = src[(2 * i + 1) * num_channels];
+                const float d = (x0 - x1) * INV_SQRT2;
+                e += d * d;
+            }
+            hf_window_energy[window] = e;
         }
 
         float hf_total = 0.0f;

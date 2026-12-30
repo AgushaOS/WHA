@@ -5,6 +5,7 @@
 #include <cmath>
 #include <algorithm>
 #include <climits>
+#include <cstdint>
 
 struct DualAllocResult {
     std::vector<int> bits0;
@@ -53,13 +54,16 @@ inline void allocate_bits_dual_into(
         for (int64_t i = 0; i < energy0.size() * (target_kbps / (stereo ? 2 : 1) >= 24.0f ? 4 : 1) / 16; i++) {
             bits0[i] = 2;
         }
-        if (stereo) {
-            for (int64_t i = 0; i < energy0.size() * 1 / 16; i++) {
-                if (energy1[i] >= energy0[i] * 0.01) {
-                    bits1[i] = 2;
-                }
-            }
+
+        if (energy0.size() == 32) {
+            bits0[1] = 3;
         }
+
+        for (int64_t i = 1; i < energy0.size() * 1 / 16; i++) {
+               // if (energy1[i] >= energy0[i] * 0.01) {
+                    bits1[i] = 2;
+                //}
+            }
 
     if (target_kbps / (stereo ? 2 : 1) <= 96.0f) {
         for (int64_t i = energy0.size() * 13 / 16; i < energy0.size(); i++) {
@@ -157,11 +161,11 @@ inline void allocate_bits_dual_into(
         }
     }
 
-    struct GainEntry {
+    struct GainEntry {   
         float gain;
-        int idx;
-        bool is0;
-        int next_bits;
+        uint16_t idx;
+        uint8_t is0;
+        uint8_t next_bits;
         bool operator<(const GainEntry& other) const { return gain < other.gain; }
     };
     static thread_local std::vector<GainEntry> gain_heap;
@@ -172,7 +176,7 @@ inline void allocate_bits_dual_into(
         if (!active[i]) return;
         int bits = is0 ? bits0[i] : bits1[i];
         if (bits >= max_b[i]) return;
-        int trial = (bits == 0 ? 2 : bits + 1);
+        int trial = bits + 1;
         if (trial > max_b[i]) trial = max_b[i];
         int step = (trial - bits) * coeff_counts[i];
         if (used_bits + step > total_bits_budget) return;
@@ -185,7 +189,8 @@ inline void allocate_bits_dual_into(
         float gain = (factor * decay_cur * exp2_table[bits] - factor * decay_next * exp2_table[trial]) *
                      std::max(is0 ? priority0[i] : priority1[i], eps) / sqrt_coeff_count[i];
         if (gain > 0.0f) {
-            gain_heap.push_back({gain, i, is0, trial});
+            gain_heap.push_back({gain, static_cast<uint16_t>(i), static_cast<uint8_t>(is0),
+                                 static_cast<uint8_t>(trial)});
             std::push_heap(gain_heap.begin(), gain_heap.end());
         }
     };

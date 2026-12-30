@@ -242,37 +242,29 @@ public:
 
     inline State begin_fast(size_t reserve_extra_bytes) {
         ensure_extra_bytes(reserve_extra_bytes + 24);
-        uint64_t b = 0;
-        int rem_bits = bit_count_;
-        if (rem_bits > 0) {
-            b = buffer_ << (64 - rem_bits);
-            const int full_bytes = rem_bits >> 3;
-            if (full_bytes > 0) {
-                const uint64_t be = __builtin_bswap64(b);
-                std::memcpy(data_.data() + byte_len_, &be, 8);
-                byte_len_ += static_cast<size_t>(full_bytes);
-                b <<= (full_bytes << 3);
-                rem_bits &= 7;
-            }
-        }
-        return State{data_.data() + byte_len_, data_.data() + data_.size() - 16, b, rem_bits};
+        return State{data_.data() + byte_len_, data_.data() + data_.size() - 16, buffer_, bit_count_};
     }
 
     inline void end_fast(const State& st) {
         byte_len_ = static_cast<size_t>(st.ptr - data_.data());
+        buffer_ = st.buf;
         bit_count_ = st.bits;
-        buffer_ = st.bits ? (st.buf >> (64 - st.bits)) : 0ULL;
     }
 
     static inline void fast_put(State& st, uint64_t code, int len) {
-        const int total = st.bits + len;
-        st.buf |= (code << (64 - total));
-        const uint64_t be = __builtin_bswap64(st.buf);
-        std::memcpy(st.ptr, &be, 8);
-        const int bytes_done = total >> 3;
-        st.ptr += bytes_done;
-        st.buf <<= (bytes_done << 3);
-        st.bits = total & 7;
+        const int nc = st.bits + len;
+        if (__builtin_expect(nc < 64, 1)) {
+            st.buf = (st.buf << len) | code;
+            st.bits = nc;
+        } else {
+            const int sp = 64 - st.bits;
+            const int rem = len - sp;
+            const uint64_t be = __builtin_bswap64((st.buf << sp) | (code >> rem));
+            std::memcpy(st.ptr, &be, 8);
+            st.ptr += 8;
+            st.buf = rem ? (code & ((1ULL << rem) - 1ULL)) : 0ULL;
+            st.bits = rem;
+        }
     }
 
     const std::vector<uint8_t>& data() const { return data_; }
@@ -281,41 +273,73 @@ public:
     size_t size() const { return byte_len_ * 8 + bit_count_; }
 };
 
-inline void rice_encode_signed(BitWriterMSB& writer, const int32_t* data, size_t n, int k) {
-    if (n == 0) return;
-    if (k == 0) {
-        auto st = writer.begin_fast(n * 8);
-        for (size_t i = 0; i < n; ++i) {
-            const uint32_t x = zigzag_encode(data[i]);
-            if (__builtin_expect(x <= 55u && st.ptr < st.end, 1)) {
-                const uint64_t code = ((1ULL << x) - 1ULL) << 1;
-                BitWriterMSB::fast_put(st, code, static_cast<int>(x) + 1);
-            } else {
-                writer.end_fast(st);
-                writer.write_rice_sym(x, 0);
-                st = writer.begin_fast((n - i) * 8);
-            }
+template <int K>
+static inline void rice_encode_signed_k(BitWriterMSB& writer, const int32_t* __restrict data, size_t n) {
+    constexpr uint32_t RMASK = (K > 0) ? ((1u << K) - 1u) : 0u;
+    constexpr int KP1 = K + 1;
+    auto st = writer.begin_fast(n * 8);
+    size_t i = 0;
+    for (; i + 2 <= n; i += 2) {
+        const uint32_t x0 = zigzag_encode(data[i]);
+        const uint32_t x1 = zigzag_encode(data[i + 1]);
+        const uint32_t q0 = (K > 0) ? (x0 >> K) : x0;
+        const uint32_t q1 = (K > 0) ? (x1 >> K) : x1;
+        const int l0 = static_cast<int>(q0) + KP1;
+        const int l1 = static_cast<int>(q1) + KP1;
+        if (__builtin_expect(l0 + l1 <= 56, 1)) {
+            const uint64_t c0 = (((1ULL << q0) - 1ULL) << KP1) | (K > 0 ? (x0 & RMASK) : 0ULL);
+            const uint64_t c1 = (((1ULL << q1) - 1ULL) << KP1) | (K > 0 ? (x1 & RMASK) : 0ULL);
+            BitWriterMSB::fast_put(st, (c0 << l1) | c1, l0 + l1);
+        } else {
+            writer.end_fast(st);
+            writer.write_rice_sym(x0, K);
+            writer.write_rice_sym(x1, K);
+            st = writer.begin_fast((n - i) * 8);
         }
-        writer.end_fast(st);
-    } else {
-        const uint32_t rmask = (1u << k) - 1u;
-        const int kp1 = k + 1;
-        auto st = writer.begin_fast(n * 8);
-        for (size_t i = 0; i < n; ++i) {
-            const uint32_t x = zigzag_encode(data[i]);
-            const uint32_t q = x >> k;
-            const int len = static_cast<int>(q) + kp1;
-            if (__builtin_expect(len <= 56 && st.ptr < st.end, 1)) {
-                const uint64_t code = (((1ULL << q) - 1ULL) << kp1) | (x & rmask);
-                BitWriterMSB::fast_put(st, code, len);
-            } else {
-                writer.end_fast(st);
-                writer.write_rice_sym(x, k);
-                st = writer.begin_fast((n - i) * 8);
-            }
-        }
-        writer.end_fast(st);
     }
+    if (i < n) {
+        const uint32_t x = zigzag_encode(data[i]);
+        const uint32_t q = (K > 0) ? (x >> K) : x;
+        const int len = static_cast<int>(q) + KP1;
+        if (__builtin_expect(len <= 56, 1)) {
+            const uint64_t code = (((1ULL << q) - 1ULL) << KP1) | (K > 0 ? (x & RMASK) : 0ULL);
+            BitWriterMSB::fast_put(st, code, len);
+        } else {
+            writer.end_fast(st);
+            writer.write_rice_sym(x, K);
+            return;
+        }
+    }
+    writer.end_fast(st);
+}
+
+inline void rice_encode_signed(BitWriterMSB& writer, const int32_t* __restrict data, size_t n, int k) {
+    if (n == 0) return;
+    switch (k) {
+        case 0: rice_encode_signed_k<0>(writer, data, n); return;
+        case 1: rice_encode_signed_k<1>(writer, data, n); return;
+        case 2: rice_encode_signed_k<2>(writer, data, n); return;
+        case 3: rice_encode_signed_k<3>(writer, data, n); return;
+        case 4: rice_encode_signed_k<4>(writer, data, n); return;
+        default: break;
+    }
+    const uint32_t rmask = (1u << k) - 1u;
+    const int kp1 = k + 1;
+    auto st = writer.begin_fast(n * 8);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t x = zigzag_encode(data[i]);
+        const uint32_t q = x >> k;
+        const int len = static_cast<int>(q) + kp1;
+        if (__builtin_expect(len <= 56, 1)) {
+            const uint64_t code = (((1ULL << q) - 1ULL) << kp1) | (x & rmask);
+            BitWriterMSB::fast_put(st, code, len);
+        } else {
+            writer.end_fast(st);
+            writer.write_rice_sym(x, k);
+            st = writer.begin_fast((n - i) * 8);
+        }
+    }
+    writer.end_fast(st);
 }
 
 inline void rice_encode(BitWriterMSB& writer, const std::vector<uint32_t>& data, int k) {

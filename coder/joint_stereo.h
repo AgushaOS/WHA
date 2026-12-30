@@ -35,7 +35,7 @@ inline void ms_to_lr_inplace(std::vector<float>& mid, std::vector<float>& side)
 
 inline int get_is_base_original(float target_kbps) {
     if (target_kbps < 64.0f)        return 1;
-    else if (target_kbps < 96.0f)   return 1;
+    else if (target_kbps < 96.0f)   return 2;
     else if (target_kbps < 128.0f)  return 2;
     else if (target_kbps < 160.0f)  return 4;
     else if (target_kbps < 190.0f)  return 8;

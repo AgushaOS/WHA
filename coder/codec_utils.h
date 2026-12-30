@@ -2,13 +2,13 @@
 #include <vector>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <climits>
-
-inline int get_scale_bits(int band_idx) {
-    return 8;
-}
-
+#include <limits>
+#include "precision.h"
+ 
+ 
 inline int compute_optimal_rice_k(const std::vector<uint32_t>& vals, int max_k = 7) {
     const size_t n = vals.size();
     if (n == 0) return 0;
@@ -52,14 +52,14 @@ inline int compute_optimal_rice_k(const std::vector<uint32_t>& vals, int max_k =
     }
     return best_k;
 }
-
+ 
 inline size_t estimate_rice_bits(const std::vector<uint32_t>& vals, int k) {
     size_t total = 0;
     for (uint32_t v : vals)
         total += (v >> k) + 1 + k;
     return total;
 }
-
+ 
 inline std::vector<uint8_t> pack_bits(const std::vector<bool>& bits, int start, int end) {
     int count = end - start;
     int bytes = (count + 7) / 8;
@@ -72,40 +72,96 @@ inline std::vector<uint8_t> pack_bits(const std::vector<bool>& bits, int start, 
     }
     return packed;
 }
-
+ 
 inline float scale_and_bits_to_step(float scale, int bits) {
     if (bits <= 0) return 0.0f;
     int max_int = (bits > 1) ? ((1 << (bits - 1)) - 1) : 1;
     return scale / max_int;
 }
-
+ 
 static constexpr float SCALE_LOG_MIN = -6.0f;
 static constexpr float SCALE_LOG_MAX =  1.0f;
 static constexpr float SBR_RMS_MIN = 1e-6f;
-static constexpr int SBR_RMS_BITS = 6;
 
-inline uint32_t sbr_rms_to_index(float step, int sb) {
-    if (step <= 0.0f) return 0;
-    float log_s   = log10f(std::max(step, 1e-12f));
-    int   max_idx = (1 << sb) - 1;
-    int   idx     = (int)((log_s - SCALE_LOG_MIN) * max_idx / (SCALE_LOG_MAX - SCALE_LOG_MIN));
-    idx = std::clamp(idx, 0, max_idx);
-    return (uint32_t)idx;
+static inline float fast_log2f_pos(float x) {
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    const int32_t e = static_cast<int32_t>(bits - 0x3f3504f3u) >> 23;
+    bits -= static_cast<uint32_t>(e) << 23;
+    float m;
+    std::memcpy(&m, &bits, sizeof(m));
+    const float u = m - 1.0f;
+    return static_cast<float>(e) + u * (1.4426950f + u * (-0.7213475f + u * (0.4808983f - 0.310f * u)));
 }
 
-static constexpr uint8_t IS_INV_HUFF_CODE[16] = {
-    0x1, 0x0, 0x5, 0x6, 0x4, 0x19, 0x1B, 0x9,
-    0x7, 0x1A, 0x18, 0x1F, 0x5, 0x1E, 0x8, 0x0E
-};
-static constexpr uint8_t IS_INV_HUFF_LEN[16] = {
-    1, 3, 4, 5, 4, 6, 6, 6, 4, 6, 6, 7, 5, 7, 6, 6
+struct QuantConst { float k, b_mid, b_ceil; };
+inline constexpr QuantConst quant_const(int bits) {
+    const float m = static_cast<float>((1 << bits) - 1);
+    return { 0.3010299956639812f * (m / 7.0f), 6.0f * (m / 7.0f) + 0.5f, 6.0f * (m / 7.0f) + 0.999f };
+}
+inline constexpr QuantConst QUANT_CONST[9] = {
+    {}, {}, {}, {}, quant_const(4), quant_const(5), quant_const(6), quant_const(7), quant_const(8) };
+
+struct ScaleStepTable {
+    float lut[256];
+    float inv_lut[256];
+    float mid[256];
+    float ceil[256];
 };
 
-inline uint32_t get_scale_idx(float step, int sb) {
-    if (step <= 0.0f) return 0;
-    float log_s   = log10f(std::max(step, 1e-12f));
-    int   max_idx = (1 << sb) - 1;
-    int   idx     = (int)((log_s - SCALE_LOG_MIN) * max_idx / (SCALE_LOG_MAX - SCALE_LOG_MIN));
-    idx = std::clamp(idx, 0, max_idx);
-    return (uint32_t)idx;
+struct ScaleQuantTables {
+    ScaleStepTable t[QUANT_BITS_MAX - QUANT_BITS_MIN + 1];
+
+    ScaleQuantTables() {
+        constexpr double log_min = -6.0;
+        constexpr double log_span = 7.0;
+        for (int bits = QUANT_BITS_MIN; bits <= QUANT_BITS_MAX; ++bits) {
+            ScaleStepTable& q = t[bits - QUANT_BITS_MIN];
+            const int max = (1 << bits) - 1;
+            for (int i = 0; i <= max; ++i) {
+                const float v = static_cast<float>(std::pow(10.0, log_min + i * log_span / static_cast<double>(max)));
+                q.lut[i] = v;
+                q.inv_lut[i] = 1.0f / v;
+                q.mid[i] = (i < max)
+                    ? static_cast<float>(std::pow(10.0, log_min + (i + 0.5) * log_span / static_cast<double>(max)))
+                    : std::numeric_limits<float>::infinity();
+                q.ceil[i] = (i < max)
+                    ? static_cast<float>(std::pow(10.0, log_min + (i + 1e-3) * log_span / static_cast<double>(max)))
+                    : std::numeric_limits<float>::infinity();
+            }
+        }
+    }
+    const ScaleStepTable& operator[](int bits) const { return t[bits - QUANT_BITS_MIN]; }
+};
+
+inline const ScaleQuantTables g_scale_quant_tables;
+
+inline int get_scale_idx_ceil(float want, int bits) {
+    const ScaleStepTable& q = g_scale_quant_tables[bits];
+    const int max = (1 << bits) - 1;
+    if (__builtin_expect(!(want > q.ceil[0]), 0)) return 0;
+    if (__builtin_expect(want > q.ceil[max - 1], 0)) return max;
+    int idx = static_cast<int>(fast_log2f_pos(want) * QUANT_CONST[bits].k + QUANT_CONST[bits].b_ceil);
+    if (idx < 0) idx = 0;
+    else if (idx > max) idx = max;
+    if (idx < max && want > q.ceil[idx]) ++idx;
+    else if (idx > 0 && want <= q.ceil[idx - 1]) --idx;
+    return idx;
+}
+
+inline uint32_t get_scale_idx(float step, int bits) {
+    const ScaleStepTable& q = g_scale_quant_tables[bits];
+    const int max = (1 << bits) - 1;
+    if (__builtin_expect(!(step >= q.mid[0]), 0)) return 0u;
+    if (__builtin_expect(step >= q.mid[max - 1], 0)) return static_cast<uint32_t>(max);
+    int idx = static_cast<int>(fast_log2f_pos(step) * QUANT_CONST[bits].k + QUANT_CONST[bits].b_mid);
+    if (idx < 0) idx = 0;
+    else if (idx > max) idx = max;
+    if (idx < max && step >= q.mid[idx]) ++idx;
+    else if (idx > 0 && step < q.mid[idx - 1]) --idx;
+    return static_cast<uint32_t>(idx);
+}
+
+inline uint32_t sbr_rms_to_index(float rms, int sb) {
+    return get_scale_idx(rms, sb);
 }

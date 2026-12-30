@@ -1,4 +1,5 @@
 #pragma once
+#include "entropy_models.h"
 #include <vector>
 #include <cstdint>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include "sbr_common.h"
 #include "pred_state.h"
 #include "entropy_decoder.h"
+#include "cabac_is_sbr.h"
 
 extern float SBR_W0;
 extern float SBR_W1;
@@ -33,6 +35,8 @@ struct SBRDecodeResult {
     std::vector<uint32_t> rms_idx;
     std::vector<uint8_t>  shape_mask;
     std::vector<int>      indices;
+    std::vector<int>      prev_src_long;
+    std::vector<int>      prev_src_short;
     bool                  used = false;
 
     void ensure_size(int bands) {
@@ -60,102 +64,13 @@ struct SBRDecodeResult {
     }
 };
 
-struct SbrHuffEntry { uint8_t sym; uint8_t len; };
-struct SbrSubDesc   { uint16_t offset; uint8_t bits; uint8_t pad; };
-
-struct SbrLuts {
-    static constexpr int PRIM_BITS = 6;
-    static constexpr int PRIM_SIZE = 1 << PRIM_BITS;
-    static constexpr int MAX_SUBS  = 64;
-    static constexpr int MAX_SUB_ENTRIES = 256;
-
-    SbrHuffEntry rms_prim[SBR_PRED_MODES][PRIM_SIZE];
-    SbrHuffEntry shape_prim[16][PRIM_SIZE];
-    SbrHuffEntry sub_entries[MAX_SUB_ENTRIES];
-    SbrSubDesc   sub_desc[MAX_SUBS];
-    int          sub_count = 0;
-    int          sub_pos   = 0;
-
-    template <int N>
-    void build_table(SbrHuffEntry (&prim)[PRIM_SIZE], const uint8_t (&len)[N]) {
-        const auto codes = sbr_canonical_codes(len);
-        std::memset(prim, 0, sizeof(prim));
-        uint8_t pfx_max_rem[PRIM_SIZE] = {};
-        for (int sym = 0; sym < N; ++sym) {
-            const int l = len[sym];
-            if (l <= PRIM_BITS) {
-                const int first = codes[sym] << (PRIM_BITS - l);
-                const int cnt = 1 << (PRIM_BITS - l);
-                for (int k = 0; k < cnt; ++k)
-                    prim[first + k] = { (uint8_t)sym, (uint8_t)l };
-            } else {
-                const int rem = l - PRIM_BITS;
-                const int pfx = codes[sym] >> rem;
-                if (rem > pfx_max_rem[pfx]) pfx_max_rem[pfx] = (uint8_t)rem;
-            }
-        }
-        int pfx_to_sub[PRIM_SIZE];
-        for (int p = 0; p < PRIM_SIZE; ++p) {
-            if (pfx_max_rem[p] == 0) { pfx_to_sub[p] = -1; continue; }
-            const int bits = pfx_max_rem[p];
-            const int cnt = 1 << bits;
-            const int sid = sub_count++;
-            sub_desc[sid] = { (uint16_t)sub_pos, (uint8_t)bits, 0 };
-            prim[p] = { (uint8_t)sid, 0 };
-            std::memset(sub_entries + sub_pos, 0, (size_t)cnt * sizeof(SbrHuffEntry));
-            pfx_to_sub[p] = sid;
-            sub_pos += cnt;
-        }
-        for (int sym = 0; sym < N; ++sym) {
-            const int l = len[sym];
-            if (l <= PRIM_BITS) continue;
-            const int rem = l - PRIM_BITS;
-            const int pfx = codes[sym] >> rem;
-            const SbrSubDesc& sd = sub_desc[pfx_to_sub[pfx]];
-            const int tail = codes[sym] & ((1 << rem) - 1);
-            const int first = tail << (sd.bits - rem);
-            const int cnt = 1 << (sd.bits - rem);
-            for (int k = 0; k < cnt; ++k)
-                sub_entries[sd.offset + first + k] = { (uint8_t)sym, (uint8_t)rem };
-        }
-    }
-
-    SbrLuts() {
-        for (int m = 0; m < SBR_PRED_MODES; ++m)
-            build_table(rms_prim[m], SBR_RMS_LEN[m]);
-        for (int c = 0; c < 16; ++c)
-            build_table(shape_prim[c], SBR_SHAPE_LEN[c]);
-    }
-};
-
-inline const SbrLuts& sbr_luts() {
-    static const SbrLuts luts;
-    return luts;
-}
-
-inline int sbr_read_symbol_2lvl(BitReaderMSB& reader, const SbrLuts& luts,
-                                const SbrHuffEntry* prim)
-{
-    const SbrHuffEntry e = prim[reader.peek_bits(SbrLuts::PRIM_BITS)];
-    if (__builtin_expect(e.len != 0, 1)) {
-        reader.skip_bits(e.len);
-        return e.sym;
-    }
-    reader.skip_bits(SbrLuts::PRIM_BITS);
-    const SbrSubDesc& sd = luts.sub_desc[e.sym];
-    const SbrHuffEntry e2 = luts.sub_entries[sd.offset + reader.peek_bits(sd.bits)];
-    if (__builtin_expect(e2.len == 0, 0))
-        throw std::runtime_error("Invalid SBR Huffman code");
-    reader.skip_bits(e2.len);
-    return e2.sym;
-}
-
-inline void sbr_decode_v23(SBRDecodeResult& result,
-                           BitReaderMSB& reader,
-                           const std::vector<uint8_t>& active0,
-                           int sbr_end, int expected_bands,
-                           bool can_state_pred,
-                           const ModeState& pred_state)
+inline void sbr_decode_cabac(SBRDecodeResult& result,
+                             BacDec<BitReaderMSB>& bac,
+                             CabacState& cabac,
+                             const std::vector<uint8_t>& active0,
+                             int sbr_end, int expected_bands,
+                             bool can_state_pred,
+                             const ModeState& pred_state)
 {
     result.used = false;
     result.indices.clear();
@@ -167,115 +82,12 @@ inline void sbr_decode_v23(SBRDecodeResult& result,
 
     result.ensure_size(expected_bands);
     result.used = true;
-    const SbrLuts& luts = sbr_luts();
-    const ScaleExp10Tables& exp_tbl = get_scale_exp10_tables();
-
-    const size_t pvalid_sz = pred_state.prev_sbr_valid.size();
-    const uint8_t* pvalid = pred_state.prev_sbr_valid.data();
-    const uint8_t* pnoise = pred_state.prev_sbr_noise.data();
-    const uint8_t* pshape = pred_state.prev_sbr_shape.data();
-    const uint32_t* prms  = pred_state.prev_sbr_rms.data();
-
-    const int count = (int)result.indices.size();
-    const bool any_residual = reader.read_bits(1) != 0;
-    bool any_history = false;
-    if (!any_residual) {
-        for (int idx : result.indices) {
-            const bool hist = can_state_pred && (size_t)idx < pvalid_sz && pvalid[idx];
-            result.noise_flag[idx] = hist ? (pnoise[idx] != 0 ? 1 : 0) : 1;
-            any_history |= hist;
-        }
-    } else {
-        const bool use_huff = (count >= 8) && (reader.read_bits(1) == 0);
-        if (use_huff) {
-            const HuffLutEntry8* inv_lut = get_is_inv_huff_lut();
-            int pos = 0;
-            while (pos < count) {
-                const HuffLutEntry8 e = inv_lut[reader.peek_bits(7)];
-                if (__builtin_expect(e.length == 0, 0))
-                    throw std::runtime_error("Invalid SBR noise Huffman code");
-                reader.skip_bits(e.length);
-                const int nibble = e.symbol;
-                for (int s = 0; s < 4 && pos < count; ++s, ++pos) {
-                    const int idx = result.indices[pos];
-                    const bool hist = can_state_pred && (size_t)idx < pvalid_sz && pvalid[idx];
-                    int flag = hist ? (pnoise[idx] != 0) : 1;
-                    flag ^= ((nibble >> (3 - s)) & 1);
-                    result.noise_flag[idx] = (uint8_t)flag;
-                    any_history |= hist;
-                }
-            }
-        } else {
-            for (int idx : result.indices) {
-                const bool hist = can_state_pred && (size_t)idx < pvalid_sz && pvalid[idx];
-                int flag = hist ? (pnoise[idx] != 0) : 1;
-                flag ^= (int)reader.read_bits(1);
-                result.noise_flag[idx] = (uint8_t)flag;
-                any_history |= hist;
-            }
-        }
-    }
-
-    const int raw_mode = any_history ? (int)reader.read_bits(2) : SBR_MODE_FREQ;
-    const bool rms_all_zero = (raw_mode == 3);
-    const int mode = rms_all_zero ? 0 : raw_mode;
-
-    const SbrHuffEntry* rms_prim = luts.rms_prim[mode];
-    const int half_bands = expected_bands / 2;
-    int prev_bits = 0, prev_value = 0, prev_hist = -1;
-    bool first = true;
-
+    cabac_decode_sbr(bac, cabac, result.indices, expected_bands,
+                     result.noise_flag.data(), result.rms_idx.data(), result.shape_mask.data(),
+                     can_state_pred, pred_state);
     for (int idx : result.indices) {
-        const bool high_prec = (idx < half_bands);
-        const int bits = high_prec ? 8 : SBR_RMS_BITS;
-        const int max_idx = (1 << bits) - 1;
-        const int time = (can_state_pred && (size_t)idx < pvalid_sz && pvalid[idx])
-            ? (int)prms[idx] : -1;
-        int p;
-        if (first) {
-            p = (mode == SBR_MODE_FREQ) ? -1 : time;
-            first = false;
-        } else {
-            const int freq = sbr_convert_index(prev_value, prev_bits, bits);
-            if (mode == SBR_MODE_FREQ || time < 0)
-                p = freq;
-            else if (mode == 0 || prev_hist < 0)
-                p = time;
-            else {
-                const int slope = time - sbr_convert_index(prev_hist, prev_bits, bits);
-                p = std::clamp(freq + slope, 0, max_idx);
-            }
-        }
-        int value;
-        if (rms_all_zero) {
-            value = std::clamp(p, 0, max_idx);
-        } else if (p < 0) {
-            value = (int)reader.read_bits(bits);
-        } else {
-            const int sym = sbr_read_symbol_2lvl(reader, luts, rms_prim);
-            value = sym == SBR_RMS_ESC ? (int)reader.read_bits(bits)
-                                       : p + zigzag_decode((uint32_t)sym);
-            value = std::clamp(value, 0, max_idx);
-        }
-        result.rms_idx[idx] = (uint32_t)value;
-        result.rms[idx] = high_prec ? exp_tbl.lut8[value] : exp_tbl.lut6[value];
-        prev_bits = bits;
-        prev_value = value;
-        prev_hist = time;
-    }
-
-    const bool shape_all_match = reader.read_bits(1) != 0;
-    if (shape_all_match) {
-        for (int idx : result.indices) {
-            const bool hist = can_state_pred && (size_t)idx < pvalid_sz && pvalid[idx];
-            result.shape_mask[idx] = hist ? (pshape[idx] & 0x0Fu) : 0u;
-        }
-    } else {
-        int context = 0;
-        for (int idx : result.indices) {
-            context = sbr_read_symbol_2lvl(reader, luts, luts.shape_prim[context]);
-            result.shape_mask[idx] = (uint8_t)context;
-        }
+        const int bits = sbr_bits(idx, expected_bands);
+        result.rms[idx] = idx_to_step(result.rms_idx[idx], bits);
     }
 }
 
@@ -428,6 +240,91 @@ static inline void sbr_scale2(const float* __restrict a, const float* __restrict
     }
 }
 
+struct SbrWptTransfer {
+    const float* A;
+    const float* T_self;
+    const float* T_lo;
+    const float* T_hi;
+};
+
+static inline SbrWptTransfer sbr_get_wpt_transfer(int band_count) {
+    static constexpr float A32[32] = {
+        0.03353f, 0.13621f, 0.44836f, 0.16398f, 0.46030f, 1.79455f, 0.54765f, 0.19496f,
+        0.39118f, 2.16630f, 7.18554f, 1.84025f, 0.65592f, 1.81750f, 0.63784f, 0.23490f,
+        0.31623f, 1.88533f, 7.07333f, 2.62383f, 7.36257f, 28.75892f, 8.66877f, 1.56365f,
+        0.77969f, 2.19123f, 7.17963f, 1.84057f, 0.65582f, 1.79293f, 0.54465f, 0.13405f
+    };
+    static constexpr float T_self32[32] = {
+        1.0221f, 1.0181f, 0.9468f, 1.0118f, 0.9661f, 0.9502f, 0.9925f, 0.9484f,
+        0.8908f, 1.0200f, 0.9543f, 0.9467f, 1.0115f, 0.9481f, 0.9718f, 0.8115f,
+        0.7397f, 1.0164f, 0.9497f, 1.0101f, 0.9679f, 0.9590f, 0.9982f, 0.8734f,
+        0.9480f, 1.0152f, 0.9535f, 0.9462f, 1.0113f, 0.9472f, 0.9943f, 1.0126f
+    };
+    static constexpr float T_lo32[32] = {
+        0.0000f, 0.0172f, 0.0253f, 0.0539f, 0.0484f, 0.0150f, 0.0864f, 0.0610f,
+        0.1044f, 0.0135f, 0.0256f, 0.0559f, 0.1564f, 0.0220f, 0.0822f, 0.0530f,
+        0.2224f, 0.0130f, 0.0237f, 0.0557f, 0.0491f, 0.0165f, 0.0883f, 0.0682f,
+        0.2521f, 0.0252f, 0.0259f, 0.0538f, 0.1577f, 0.0257f, 0.0865f, 0.0700f
+    };
+    static constexpr float T_hi32[32] = {
+        0.0386f, 0.0598f, 0.0168f, 0.1304f, 0.0271f, 0.0183f, 0.0151f, 0.2292f,
+        0.0353f, 0.0588f, 0.0083f, 0.0399f, 0.0284f, 0.0192f, 0.0114f, 0.3387f,
+        0.0386f, 0.0604f, 0.0121f, 0.1285f, 0.0291f, 0.0170f, 0.0074f, 0.0930f,
+        0.0305f, 0.0601f, 0.0081f, 0.0386f, 0.0281f, 0.0168f, 0.0087f, 0.0000f
+    };
+    static constexpr float A16[16] = {
+        0.06703f, 0.27233f, 0.89649f, 0.32790f, 0.92030f, 3.58898f, 1.09526f, 0.38982f,
+        0.78193f, 4.33278f, 14.37243f, 3.68060f, 1.31179f, 3.58541f, 1.08876f, 0.26780f
+    };
+    static constexpr float T_self16[16] = {
+        1.0213f, 1.0181f, 0.9473f, 1.0119f, 0.9666f, 0.9515f, 0.9928f, 0.9487f,
+        0.8911f, 1.0218f, 0.9574f, 0.9476f, 1.0113f, 0.9493f, 0.9947f, 1.0106f
+    };
+    static constexpr float T_lo16[16] = {
+        0.0000f, 0.0172f, 0.0254f, 0.0543f, 0.0487f, 0.0154f, 0.0871f, 0.0615f,
+        0.1050f, 0.0140f, 0.0261f, 0.0567f, 0.1571f, 0.0233f, 0.0860f, 0.0683f
+    };
+    static constexpr float T_hi16[16] = {
+        0.0380f, 0.0594f, 0.0158f, 0.1298f, 0.0270f, 0.0176f, 0.0141f, 0.2282f,
+        0.0348f, 0.0594f, 0.0084f, 0.0389f, 0.0288f, 0.0169f, 0.0088f, 0.0000f
+    };
+    if (band_count == 32) return { A32, T_self32, T_lo32, T_hi32 };
+    if (band_count == 16) return { A16, T_self16, T_lo16, T_hi16 };
+    return { nullptr, nullptr, nullptr, nullptr };
+}
+
+static inline void sbr_suppress_upper_edge(float* __restrict x, int n, bool odd_band, float alpha) {
+    if (n < 4 || alpha <= 0.0f) return;
+    float e_in = 0.0f;
+    for (int j = 0; j < n; ++j) e_in += x[j] * x[j];
+    if (e_in <= 1e-24f) return;
+    const float c = odd_band ? (-0.5f * alpha) : (0.5f * alpha);
+    float tmp[128];
+    std::vector<float> heap;
+    float* y = tmp;
+    if (n > 128) { heap.resize(n); y = heap.data(); }
+    float e_out = 0.0f;
+    {
+        const float v = x[0] + c * (x[0] + x[1]);
+        y[0] = v;
+        e_out += v * v;
+    }
+    for (int j = 1; j < n - 1; ++j) {
+        const float v = x[j] + c * (x[j - 1] + x[j + 1]);
+        y[j] = v;
+        e_out += v * v;
+    }
+    {
+        const float v = x[n - 1] + c * (x[n - 2] + x[n - 1]);
+        y[n - 1] = v;
+        e_out += v * v;
+    }
+    if (e_out > 1e-24f) {
+        const float g = sqrtf(e_in / e_out);
+        for (int j = 0; j < n; ++j) x[j] = y[j] * g;
+    }
+}
+
 enum class SbrStereoMode : uint8_t { LR, MS, IS };
 
 struct SbrStereoInfo {
@@ -445,7 +342,7 @@ inline void sbr_synthesize(
     const SbrStereoInfo*             st,
     const std::vector<uint8_t>&      active0,
     const std::vector<int>&          band_shapes,
-    const SBRDecodeResult&           sbr,
+    SBRDecodeResult&                 sbr,
     int                              sbr_end,
     uint32_t                         block_idx,
     float                            w0,
@@ -476,20 +373,10 @@ inline void sbr_synthesize(
             get_sbr_shape_weights(static_cast<uint8_t>(m), w0, w1, shape_weights_tbl[m]);
     }
 
-    static thread_local int prev_src_small[64];
-    static thread_local int prev_src_bands = 0;
-    static thread_local std::vector<int> prev_src_heap;
-    int* previous_source = prev_src_small;
-    if (band_count <= 64) {
-        if (prev_src_bands != band_count) {
-            std::fill_n(prev_src_small, band_count, -1);
-            prev_src_bands = band_count;
-        }
-    } else {
-        if ((int)prev_src_heap.size() != band_count)
-            prev_src_heap.assign(band_count, -1);
-        previous_source = prev_src_heap.data();
-    }
+    std::vector<int>& prev_src_vec = (band_count > 16) ? sbr.prev_src_long : sbr.prev_src_short;
+    if ((int)prev_src_vec.size() != band_count)
+        prev_src_vec.assign(band_count, -1);
+    int* previous_source = prev_src_vec.data();
 
     int avail_stack[64];
     uint8_t used_stack[64];
@@ -516,6 +403,78 @@ inline void sbr_synthesize(
     static thread_local std::vector<float> wrap_a_heap, wrap_b_heap;
     static thread_local std::vector<uint64_t> noise_heap;
 
+    float rms_comp[64];
+    float edge_alpha[64];
+    const int n_comp = std::min(band_count, 64);
+    std::fill_n(rms_comp, n_comp, 1.0f);
+    std::fill_n(edge_alpha, n_comp, 0.0f);
+
+    const SbrWptTransfer wt = sbr_get_wpt_transfer(band_count);
+    if (wt.A && band_count <= 64) {
+        float D[64] = {};
+        float X[64] = {};
+        uint8_t is_sbr_b[64] = {};
+        uint8_t need_energy[64] = {};
+        for (int i : sbr.indices) {
+            if (i < sbr_end) {
+                is_sbr_b[i] = 1;
+                if (i > 0) need_energy[i - 1] = 1;
+                if (i + 1 < band_count) need_energy[i + 1] = 1;
+            }
+        }
+        for (int b = 0; b < band_count; ++b) {
+            const int nb = band_shapes[b];
+            if (nb <= 0) continue;
+            float u = 0.0f;
+            if (is_sbr_b[b]) {
+                const float r = sbr.rms[b];
+                const SbrStereoMode bm = st ? static_cast<SbrStereoMode>(st->mode[b]) : SbrStereoMode::LR;
+                u = (st && bm == SbrStereoMode::IS) ? (0.5f * r * r) : (r * r);
+            } else if (need_energy[b] && active0[b]) {
+                float e0 = 0.0f, e1 = 0.0f, dot_unused = 0.0f;
+                if (st) {
+                    sbr_stats(ch0_bands[b].data(), ch1_bands[b].data(), nb, e0, e1, dot_unused);
+                    u = 0.5f * (e0 + e1) / (float)nb;
+                } else {
+                    sbr_stats(ch0_bands[b].data(), ch0_bands[b].data(), nb, e0, e1, dot_unused);
+                    u = e0 / (float)nb;
+                }
+            } else {
+                continue;
+            }
+            D[b] = u / wt.A[b];
+            X[b] = D[b];
+        }
+
+        float t_lo_eff[64];
+        for (int b = 0; b < band_count; ++b) t_lo_eff[b] = wt.T_lo[b];
+        for (int i : sbr.indices) {
+            if (i >= sbr_end || i + 1 >= band_count) break;
+            if (wt.T_lo[i + 1] > 0.08f && D[i] > 1e-24f && D[i + 1] < 0.5f * D[i]) {
+                const float ratio = D[i + 1] / D[i];
+                const float a = std::clamp((0.5f - ratio) * 1.9f, 0.0f, 0.95f);
+                edge_alpha[i] = a;
+                t_lo_eff[i + 1] = wt.T_lo[i + 1] * (1.0f - 0.72f * a);
+            }
+        }
+
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int i : sbr.indices) {
+                if (i >= sbr_end) break;
+                const float w_lo = (i > 0 && !is_sbr_b[i - 1]) ? 0.70f : 1.0f;
+                const float w_hi = (i + 1 < band_count && !is_sbr_b[i + 1]) ? 0.70f : 1.0f;
+                const float leak_lo = (i > 0) ? w_lo * t_lo_eff[i] * X[i - 1] : 0.0f;
+                const float leak_hi = (i + 1 < band_count) ? w_hi * wt.T_hi[i] * X[i + 1] : 0.0f;
+                const float target = (D[i] - leak_lo - leak_hi) / wt.T_self[i];
+                X[i] = std::clamp(target, 0.0f, D[i]);
+            }
+        }
+        for (int i : sbr.indices) {
+            if (i >= sbr_end) break;
+            rms_comp[i] = (D[i] > 1e-24f) ? sqrtf(X[i] / D[i]) : 0.0f;
+        }
+    }
+
     constexpr int IDEAL_DISTANCE = 2;
     constexpr float MIN_SIDE_RATIO = 0.01f;
     constexpr float MAX_SIDE_RATIO = 0.5f;
@@ -528,17 +487,17 @@ inline void sbr_synthesize(
         if (N <= 0)
             continue;
 
-        const float target_rms = sbr.rms[i];
+        const float target_rms = sbr.rms[i] * (i < 64 ? rms_comp[i] : 1.0f);
         int source_band = -1;
 
         if (!sbr.noise_flag[i] && avail_count > 0) {
             const int target_plus = i + IDEAL_DISTANCE;
             const int prev_s = previous_source[i];
-            auto find_source = [&]() {
+            auto find_source = [&](bool allow_prev) {
                 int best_dist = INT_MAX;
                 for (int k = 0; k < avail_count; ++k) {
                     const int src = available_sources[k];
-                    if (source_used[src] || src == prev_s)
+                    if (source_used[src] || (!allow_prev && src == prev_s))
                         continue;
                     const int d = src - target_plus;
                     const int dist = d * d;
@@ -551,10 +510,13 @@ inline void sbr_synthesize(
                 }
             };
 
-            find_source();
+            find_source(false);
             if (source_band < 0) {
                 std::memset(source_used, 0, (size_t)band_count);
-                find_source();
+                find_source(false);
+            }
+            if (source_band < 0) {
+                find_source(true);
             }
         }
 
@@ -605,6 +567,9 @@ inline void sbr_synthesize(
                 if (mode == SbrStereoMode::MS) {
                     for (int s = 0; s < 4; ++s)
                         sbr_fill_noise_stereo<true>(out0, out1, w, starts[s], ends[s], g0_arr[s], g0_arr[s]);
+                } else if (out1 && !st->active1[i]) {
+                    for (int s = 0; s < 4; ++s)
+                        sbr_fill_noise_stereo<false>(out0, out1, w, starts[s], ends[s], g0_arr[s], g0_arr[s]);
                 } else {
                     for (int s = 0; s < 4; ++s)
                         sbr_fill_noise<false>(out0, w, starts[s], ends[s], g0_arr[s]);
@@ -623,11 +588,20 @@ inline void sbr_synthesize(
                 } else if (mode == SbrStereoMode::MS) {
                     const float g = sqrtf(seg_e / len);
                     sbr_fill_noise_stereo<true>(out0, out1, w, starts[s], ends[s], g, g);
+                } else if (out1 && !st->active1[i]) {
+                    const float g = sqrtf(seg_e / len);
+                    sbr_fill_noise_stereo<false>(out0, out1, w, starts[s], ends[s], g, g);
                 } else {
                     sbr_fill_noise<false>(out0, w, starts[s], ends[s], sqrtf(seg_e / len));
                 }
             }
 #endif
+            if (i < 64 && edge_alpha[i] > 0.0f) {
+                const bool odd_b = (i & 1) != 0;
+                sbr_suppress_upper_edge(out0, N, odd_b, edge_alpha[i]);
+                if (out1 && (mode == SbrStereoMode::IS || mode == SbrStereoMode::MS || !st->active1[i]))
+                    sbr_suppress_upper_edge(out1, N, odd_b, edge_alpha[i]);
+            }
             continue;
         }
 
@@ -643,7 +617,8 @@ inline void sbr_synthesize(
         const float* src_a = a_vec.data();
         const float* src_b = b_vec.data();
         const int M = (int)std::min(a_vec.size(), b_vec.size());
-        if (__builtin_expect(M < N, 0)) {
+        const bool flip_parity = ((source_band ^ i) & 1) != 0;
+        if (__builtin_expect(M < N || flip_parity, 0)) {
             float* wa = wrap_a_stack;
             float* wb = wrap_b_stack;
             if (N > 64) {
@@ -656,22 +631,53 @@ inline void sbr_synthesize(
                 std::memset(wa, 0, (size_t)N * sizeof(float));
                 wb = wa;
             } else if (!stereo_src) {
-                int idx = 0;
-                for (int j = 0; j < N; ++j) { wa[j] = a_vec[idx]; if (++idx == M) idx = 0; }
+                if (M >= N && flip_parity) {
+                    int j = 0;
+#ifdef __AVX2__
+                    const __m256 vsgn = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+                    for (; j + 8 <= N; j += 8)
+                        _mm256_storeu_ps(wa + j, _mm256_xor_ps(_mm256_loadu_ps(src_a + j), vsgn));
+#endif
+                    for (; j < N; ++j) wa[j] = (j & 1) ? -src_a[j] : src_a[j];
+                } else {
+                    int idx = 0;
+                    for (int j = 0; j < N; ++j) {
+                        const float v = a_vec[idx];
+                        wa[j] = (flip_parity && (j & 1)) ? -v : v;
+                        if (++idx == M) idx = 0;
+                    }
+                }
                 wb = wa;
             } else {
-                int idx = 0;
-                for (int j = 0; j < N; ++j) {
-                    wa[j] = a_vec[idx];
-                    wb[j] = b_vec[idx];
-                    if (++idx == M) idx = 0;
+                if (M >= N && flip_parity) {
+                    int j = 0;
+#ifdef __AVX2__
+                    const __m256 vsgn = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+                    for (; j + 8 <= N; j += 8) {
+                        _mm256_storeu_ps(wa + j, _mm256_xor_ps(_mm256_loadu_ps(src_a + j), vsgn));
+                        _mm256_storeu_ps(wb + j, _mm256_xor_ps(_mm256_loadu_ps(src_b + j), vsgn));
+                    }
+#endif
+                    for (; j < N; ++j) {
+                        wa[j] = (j & 1) ? -src_a[j] : src_a[j];
+                        wb[j] = (j & 1) ? -src_b[j] : src_b[j];
+                    }
+                } else {
+                    int idx = 0;
+                    for (int j = 0; j < N; ++j) {
+                        const float va = a_vec[idx], vb = b_vec[idx];
+                        const bool neg = flip_parity && (j & 1);
+                        wa[j] = neg ? -va : va;
+                        wb[j] = neg ? -vb : vb;
+                        if (++idx == M) idx = 0;
+                    }
                 }
             }
             src_a = wa;
             src_b = wb;
         }
 
-        const bool fill_right_lr = st && stereo_src && !st->active1[i];
+        const bool fill_right_lr = st && !st->active1[i];
         const bool ms_active1 = st && st->active1[i];
 
         for (int s = 0; s < 4; ++s) {
@@ -748,12 +754,20 @@ inline void sbr_synthesize(
                     }
                 }
             } else {
-                const float g = sqrtf(seg_e / (ea + 1e-12f));
-                if (fill_right_lr)
-                    sbr_scale2(a, b, o0, o1, len, g, g);
-                else
-                    sbr_scale1(a, o0, len, g);
+                const float g0 = sqrtf(seg_e / (ea + 1e-12f));
+                if (fill_right_lr) {
+                    const float g1 = (a == b) ? g0 : sqrtf(seg_e / (eb + 1e-12f));
+                    sbr_scale2(a, b, o0, o1, len, g0, g1);
+                } else {
+                    sbr_scale1(a, o0, len, g0);
+                }
             }
+        }
+        if (i < 64 && edge_alpha[i] > 0.0f) {
+            const bool odd_b = (i & 1) != 0;
+            sbr_suppress_upper_edge(out0, N, odd_b, edge_alpha[i]);
+            if (out1 && (mode == SbrStereoMode::IS || mode == SbrStereoMode::MS || fill_right_lr))
+                sbr_suppress_upper_edge(out1, N, odd_b, edge_alpha[i]);
         }
     }
 }

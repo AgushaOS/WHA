@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <cstring>
 #include <cstddef>
+#if defined(__SSE4_1__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -79,6 +82,14 @@ public:
         return b;
     }
 
+    inline uint32_t read_bits_fast(int num_bits) {
+        if (__builtin_expect(bit_left_ < num_bits, 0)) refill();
+        const uint32_t result = static_cast<uint32_t>(buf_ >> (64 - num_bits));
+        buf_ <<= num_bits;
+        bit_left_ -= num_bits;
+        return result;
+    }
+
     inline uint64_t read_bits(int num_bits) {
         if (__builtin_expect(num_bits <= 0, 0)) return 0;
         if (__builtin_expect(num_bits <= 56, 1)) {
@@ -119,7 +130,7 @@ public:
             if (leading_ones < avail) {
                 q += static_cast<uint32_t>(leading_ones);
                 const int consume = leading_ones + 1;
-                buf_ <<= consume;
+                buf_ = (consume < 64) ? (buf_ << consume) : 0ULL;
                 bit_left_ -= consume;
                 break;
             }
@@ -136,7 +147,7 @@ public:
             const uint64_t inv = ~buf_;
             const int q = clz64(inv);
             const int total = q + 1 + k;
-            if (__builtin_expect(total <= bit_left_, 1)) {
+            if (__builtin_expect(total < bit_left_, 1)) {
                 buf_ <<= (q + 1);
                 const uint32_t r = k ? static_cast<uint32_t>(buf_ >> (64 - k)) : 0u;
                 if (k) buf_ <<= k;
@@ -147,6 +158,39 @@ public:
         const uint32_t q = read_unary();
         const uint32_t r = k > 0 ? static_cast<uint32_t>(read_bits(k)) : 0u;
         return (q << k) | r;
+    }
+
+    struct RiceLutEntry {
+        int8_t  val;
+        uint8_t len; 
+    };
+
+    struct RiceFastLuts {
+        RiceLutEntry t[4][512]; 
+        RiceFastLuts() {
+            for (int k = 0; k < 4; ++k) {
+                for (int b = 0; b < 512; ++b) {
+                    int q = 0;
+                    for (int bit = 8; bit >= 0; --bit) {
+                        if ((b >> bit) & 1) ++q;
+                        else break;
+                    }
+                    const int total = q + 1 + k;
+                    if (total <= 9) {
+                        const uint32_t rem = k ? static_cast<uint32_t>((b >> (9 - total)) & ((1 << k) - 1)) : 0u;
+                        const uint32_t u = (static_cast<uint32_t>(q) << k) | rem;
+                        t[k][b] = { static_cast<int8_t>(zigzag_decode(u)), static_cast<uint8_t>(total) };
+                    } else {
+                        t[k][b] = { 0, 0 };
+                    }
+                }
+            }
+        }
+    };
+
+    static inline const RiceFastLuts& rice_fast_luts() {
+        static const RiceFastLuts luts;
+        return luts;
     }
 
     inline void decode_rice_signed_vec(int32_t* __restrict out, int n, int k) {
@@ -172,45 +216,126 @@ public:
             }
         };
 
-        if (k == 0) {
-            for (int j = 0; j < n; ++j) {
-                if (bit_left < 32) local_refill();
-                if (__builtin_expect(ptr + 8 <= end, 1)) {
-                    const uint64_t inv = ~buf;
-                    const int q = clz64(inv);
-                    if (__builtin_expect(q + 1 <= bit_left, 1)) {
-                        buf <<= (q + 1);
-                        bit_left -= (q + 1);
-                        out[j] = zigzag_decode(static_cast<uint32_t>(q));
-                        continue;
+        int j = 0;
+        if (k <= 3) {
+            const RiceLutEntry* __restrict lut = rice_fast_luts().t[k];
+            const int rshift = k ? (64 - k) : 63;
+            for (; j + 4 <= n; ) {
+                if (bit_left < 36) {
+                    const int consumed = 64 - bit_left;
+                    const uint8_t* np = ptr + (consumed >> 3);
+                    if (__builtin_expect(np > safe_end || np + 8 > end, 0)) break;
+                    ptr = np;
+                    const int bit_off = consumed & 7;
+                    uint64_t w;
+                    std::memcpy(&w, ptr, 8);
+                    buf = __builtin_bswap64(w) << bit_off;
+                    bit_left = 64 - bit_off;
+                }
+                const RiceLutEntry e0 = lut[buf >> 55];
+                if (__builtin_expect(e0.len != 0, 1)) {
+                    buf <<= e0.len; bit_left -= e0.len; out[j++] = e0.val;
+                    const RiceLutEntry e1 = lut[buf >> 55];
+                    if (__builtin_expect(e1.len != 0, 1)) {
+                        buf <<= e1.len; bit_left -= e1.len; out[j++] = e1.val;
+                        const RiceLutEntry e2 = lut[buf >> 55];
+                        if (__builtin_expect(e2.len != 0, 1)) {
+                            buf <<= e2.len; bit_left -= e2.len; out[j++] = e2.val;
+                            const RiceLutEntry e3 = lut[buf >> 55];
+                            if (__builtin_expect(e3.len != 0, 1)) {
+                                buf <<= e3.len; bit_left -= e3.len; out[j++] = e3.val;
+                                continue;
+                            }
+                        }
                     }
                 }
-                ptr_ = ptr; buf_ = buf; bit_left_ = bit_left;
-                out[j] = zigzag_decode(read_unary());
-                ptr = ptr_; buf = buf_; bit_left = bit_left_;
+                if (bit_left < 32) local_refill();
+                const int q = clz64(~buf);
+                const int total = q + 1 + k;
+                if (__builtin_expect(ptr + 8 <= end && total < bit_left, 1)) {
+                    const uint32_t r = k ? static_cast<uint32_t>((buf << (q + 1)) >> rshift) : 0u;
+                    buf <<= total;
+                    bit_left -= total;
+                    out[j++] = zigzag_decode((static_cast<uint32_t>(q) << k) | r);
+                } else {
+                    ptr_ = ptr; buf_ = buf; bit_left_ = bit_left;
+                    const uint32_t qv = read_unary();
+                    const uint32_t r = k ? static_cast<uint32_t>(read_bits(k)) : 0u;
+                    out[j++] = zigzag_decode((qv << k) | r);
+                    ptr = ptr_; buf = buf_; bit_left = bit_left_;
+                }
+            }
+            for (; j < n; ++j) {
+                if (bit_left < 9) local_refill();
+                const RiceLutEntry e = lut[buf >> 55];
+                if (__builtin_expect(e.len != 0 && e.len <= bit_left, 1)) {
+                    buf <<= e.len;
+                    bit_left -= e.len;
+                    out[j] = e.val;
+                } else {
+                    if (bit_left < 32) local_refill();
+                    const int q = clz64(~buf);
+                    const int total = q + 1 + k;
+                    if (__builtin_expect(ptr + 8 <= end && total < bit_left, 1)) {
+                        const uint32_t r = k ? static_cast<uint32_t>((buf << (q + 1)) >> rshift) : 0u;
+                        buf <<= total;
+                        bit_left -= total;
+                        out[j] = zigzag_decode((static_cast<uint32_t>(q) << k) | r);
+                    } else {
+                        ptr_ = ptr; buf_ = buf; bit_left_ = bit_left;
+                        const uint32_t qv = read_unary();
+                        const uint32_t r = k ? static_cast<uint32_t>(read_bits(k)) : 0u;
+                        out[j] = zigzag_decode((qv << k) | r);
+                        ptr = ptr_; buf = buf_; bit_left = bit_left_;
+                    }
+                }
             }
         } else {
             const int rshift = 64 - k;
-            for (int j = 0; j < n; ++j) {
-                if (bit_left < 32) local_refill();
-                if (__builtin_expect(ptr + 8 <= end, 1)) {
-                    const uint64_t inv = ~buf;
-                    const int q = clz64(inv);
-                    const int total = q + 1 + k;
-                    if (__builtin_expect(total <= bit_left, 1)) {
-                        buf <<= (q + 1);
-                        const uint32_t r = static_cast<uint32_t>(buf >> rshift);
-                        buf <<= k;
-                        bit_left -= total;
-                        out[j] = zigzag_decode((static_cast<uint32_t>(q) << k) | r);
-                        continue;
-                    }
+            const int min_bl = 24 + k;
+            for (; j < n; ++j) {
+                if (bit_left < min_bl) {
+                    const int consumed = 64 - bit_left;
+                    const uint8_t* np = ptr + (consumed >> 3);
+                    if (__builtin_expect(np > safe_end || np + 8 > end, 0)) break;
+                    ptr = np;
+                    const int bit_off = consumed & 7;
+                    uint64_t w;
+                    std::memcpy(&w, ptr, 8);
+                    buf = __builtin_bswap64(w) << bit_off;
+                    bit_left = 64 - bit_off;
                 }
-                ptr_ = ptr; buf_ = buf; bit_left_ = bit_left;
-                const uint32_t q = read_unary();
-                const uint32_t r = static_cast<uint32_t>(read_bits(k));
-                out[j] = zigzag_decode((q << k) | r);
-                ptr = ptr_; buf = buf_; bit_left = bit_left_;
+                const int q = clz64(~buf);
+                const int total = q + 1 + k;
+                if (__builtin_expect(total < bit_left, 1)) {
+                    const uint32_t r = static_cast<uint32_t>((buf << (q + 1)) >> rshift);
+                    buf <<= total;
+                    bit_left -= total;
+                    out[j] = zigzag_decode((static_cast<uint32_t>(q) << k) | r);
+                } else {
+                    ptr_ = ptr; buf_ = buf; bit_left_ = bit_left;
+                    const uint32_t qv = read_unary();
+                    const uint32_t r = static_cast<uint32_t>(read_bits(k));
+                    out[j] = zigzag_decode((qv << k) | r);
+                    ptr = ptr_; buf = buf_; bit_left = bit_left_;
+                }
+            }
+            for (; j < n; ++j) {
+                if (bit_left < min_bl) local_refill();
+                const int q = clz64(~buf);
+                const int total = q + 1 + k;
+                if (__builtin_expect(ptr + 8 <= end && total < bit_left, 1)) {
+                    const uint32_t r = static_cast<uint32_t>((buf << (q + 1)) >> rshift);
+                    buf <<= total;
+                    bit_left -= total;
+                    out[j] = zigzag_decode((static_cast<uint32_t>(q) << k) | r);
+                } else {
+                    ptr_ = ptr; buf_ = buf; bit_left_ = bit_left;
+                    const uint32_t qv = read_unary();
+                    const uint32_t r = static_cast<uint32_t>(read_bits(k));
+                    out[j] = zigzag_decode((qv << k) | r);
+                    ptr = ptr_; buf = buf_; bit_left = bit_left_;
+                }
             }
         }
 
@@ -246,15 +371,17 @@ public:
         int j = 0;
         if constexpr (LUT_BITS <= 5) {
             for (; j + 8 <= n; j += 8) {
-                const int consumed = 64 - bit_left;
-                const uint8_t* next_ptr = ptr + (consumed >> 3);
-                if (__builtin_expect(next_ptr + 8 > end, 0)) break;
-                ptr = next_ptr;
-                const int bit_off = consumed & 7;
-                uint64_t w;
-                std::memcpy(&w, ptr, 8);
-                buf = __builtin_bswap64(w) << bit_off;
-                bit_left = 64 - bit_off;
+                if (bit_left < LUT_BITS * 8) {
+                    const int consumed = 64 - bit_left;
+                    const uint8_t* next_ptr = ptr + (consumed >> 3);
+                    if (__builtin_expect(next_ptr + 8 > end, 0)) break;
+                    ptr = next_ptr;
+                    const int bit_off = consumed & 7;
+                    uint64_t w;
+                    std::memcpy(&w, ptr, 8);
+                    buf = __builtin_bswap64(w) << bit_off;
+                    bit_left = 64 - bit_off;
+                }
                 const Entry e0 = lut[buf >> SHIFT]; buf <<= e0.length;
                 const Entry e1 = lut[buf >> SHIFT]; buf <<= e1.length;
                 const Entry e2 = lut[buf >> SHIFT]; buf <<= e2.length;
@@ -272,15 +399,17 @@ public:
             }
         } else {
             for (; j + 4 <= n; j += 4) {
-                const int consumed = 64 - bit_left;
-                const uint8_t* next_ptr = ptr + (consumed >> 3);
-                if (__builtin_expect(next_ptr + 8 > end, 0)) break;
-                ptr = next_ptr;
-                const int bit_off = consumed & 7;
-                uint64_t w;
-                std::memcpy(&w, ptr, 8);
-                buf = __builtin_bswap64(w) << bit_off;
-                bit_left = 64 - bit_off;
+                if (bit_left < LUT_BITS * 4) {
+                    const int consumed = 64 - bit_left;
+                    const uint8_t* next_ptr = ptr + (consumed >> 3);
+                    if (__builtin_expect(next_ptr + 8 > end, 0)) break;
+                    ptr = next_ptr;
+                    const int bit_off = consumed & 7;
+                    uint64_t w;
+                    std::memcpy(&w, ptr, 8);
+                    buf = __builtin_bswap64(w) << bit_off;
+                    bit_left = 64 - bit_off;
+                }
                 const Entry e0 = lut[buf >> SHIFT]; buf <<= e0.length;
                 const Entry e1 = lut[buf >> SHIFT]; buf <<= e1.length;
                 const Entry e2 = lut[buf >> SHIFT]; buf <<= e2.length;
@@ -298,6 +427,194 @@ public:
             buf <<= e.length;
             bit_left -= e.length;
             out[j] = e.symbol;
+        }
+
+        ptr_ = ptr;
+        buf_ = buf;
+        bit_left_ = bit_left;
+    }
+
+    template <int LUT_BITS, typename Entry>
+    inline bool decode_kidx_lut_vec(const Entry* __restrict lut, uint32_t* __restrict out, size_t n) {
+        const uint8_t* ptr = ptr_;
+        const uint8_t* const end = end_;
+        uint64_t buf = buf_;
+        int bit_left = bit_left_;
+        constexpr int SHIFT = 64 - LUT_BITS;
+
+        auto local_refill = [&]() {
+            const int consumed = 64 - bit_left;
+            ptr += (consumed >> 3);
+            const int bit_off = consumed & 7;
+            if (__builtin_expect(ptr + 8 <= end, 1)) {
+                uint64_t w;
+                std::memcpy(&w, ptr, 8);
+                buf = __builtin_bswap64(w) << bit_off;
+                bit_left = 64 - bit_off;
+            } else {
+                ptr_ = ptr; buf_ = buf; bit_left_ = bit_left;
+                refill_tail(bit_off);
+                ptr = ptr_; buf = buf_; bit_left = bit_left_;
+            }
+        };
+
+        for (size_t i = 0; i < n; ++i) {
+            if (bit_left < LUT_BITS) local_refill();
+            const Entry e = lut[buf >> SHIFT];
+            if (__builtin_expect(e.length == 0, 0)) {
+                ptr_ = ptr; buf_ = buf; bit_left_ = bit_left;
+                return false;
+            }
+            buf <<= e.length;
+            bit_left -= e.length;
+            out[i] = static_cast<uint32_t>(static_cast<uint8_t>(e.symbol));
+        }
+        ptr_ = ptr;
+        buf_ = buf;
+        bit_left_ = bit_left;
+        return true;
+    }
+
+    template <int LUT_BITS, typename PairEntry>
+    inline void decode_pair_lut_vec(const PairEntry* __restrict lut,
+                                    int32_t* __restrict out, int n) {
+        constexpr int SHIFT = 64 - LUT_BITS;
+        const uint8_t* ptr = ptr_;
+        const uint8_t* const end = end_;
+        uint64_t buf = buf_;
+        int bit_left = bit_left_;
+
+        auto local_refill = [&]() {
+            const int consumed = 64 - bit_left;
+            ptr += (consumed >> 3);
+            const int bit_off = consumed & 7;
+            if (__builtin_expect(ptr + 8 <= end, 1)) {
+                uint64_t w;
+                std::memcpy(&w, ptr, 8);
+                buf = __builtin_bswap64(w) << bit_off;
+                bit_left = 64 - bit_off;
+            } else {
+                ptr_ = ptr;
+                refill_tail(bit_off);
+                ptr = ptr_;
+                buf = buf_;
+                bit_left = bit_left_;
+            }
+        };
+
+        int j = 0;
+        if constexpr (LUT_BITS * 4 <= 56) {
+            for (; j + 8 <= n; j += 8) {
+                if (bit_left < LUT_BITS * 4) {
+                    const int consumed = 64 - bit_left;
+                    const uint8_t* np = ptr + (consumed >> 3);
+                    if (__builtin_expect(np + 8 > end, 0)) break;
+                    ptr = np;
+                    const int bit_off = consumed & 7;
+                    uint64_t w;
+                    std::memcpy(&w, ptr, 8);
+                    buf = __builtin_bswap64(w) << bit_off;
+                    bit_left = 64 - bit_off;
+                }
+                const PairEntry e0 = lut[buf >> SHIFT]; buf <<= e0.len;
+                const PairEntry e1 = lut[buf >> SHIFT]; buf <<= e1.len;
+                const PairEntry e2 = lut[buf >> SHIFT]; buf <<= e2.len;
+                const PairEntry e3 = lut[buf >> SHIFT]; buf <<= e3.len;
+                bit_left -= (e0.len + e1.len + e2.len + e3.len);
+                out[j]     = e0.v0; out[j + 1] = e0.v1;
+                out[j + 2] = e1.v0; out[j + 3] = e1.v1;
+                out[j + 4] = e2.v0; out[j + 5] = e2.v1;
+                out[j + 6] = e3.v0; out[j + 7] = e3.v1;
+            }
+        }
+        for (; j < n; j += 2) {
+            if (bit_left < LUT_BITS) local_refill();
+            const PairEntry e = lut[buf >> SHIFT];
+            buf <<= e.len;
+            bit_left -= e.len;
+            out[j] = e.v0;
+            if (j + 1 < n) out[j + 1] = e.v1;
+        }
+
+        ptr_ = ptr;
+        buf_ = buf;
+        bit_left_ = bit_left;
+    }
+
+    template <int LUT_BITS, typename Entry>
+    inline void decode_quad_flat_vec(const Entry* __restrict lut,
+                                     const int8_t (* __restrict vals)[4],
+                                     int32_t* __restrict out, int n) {
+        constexpr int SHIFT = 64 - LUT_BITS;
+        const uint8_t* ptr = ptr_;
+        const uint8_t* const end = end_;
+        uint64_t buf = buf_;
+        int bit_left = bit_left_;
+
+        auto local_refill = [&]() {
+            const int consumed = 64 - bit_left;
+            ptr += (consumed >> 3);
+            const int bit_off = consumed & 7;
+            if (__builtin_expect(ptr + 8 <= end, 1)) {
+                uint64_t w;
+                std::memcpy(&w, ptr, 8);
+                buf = __builtin_bswap64(w) << bit_off;
+                bit_left = 64 - bit_off;
+            } else {
+                ptr_ = ptr;
+                refill_tail(bit_off);
+                ptr = ptr_;
+                buf = buf_;
+                bit_left = bit_left_;
+            }
+        };
+
+        auto store4 = [](int32_t* dst, const int8_t* v) {
+#if defined(__SSE4_1__) || defined(__AVX2__)
+            uint32_t packed;
+            std::memcpy(&packed, v, 4);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_cvtepi8_epi32(_mm_cvtsi32_si128(static_cast<int>(packed))));
+#else
+            dst[0] = v[0]; dst[1] = v[1]; dst[2] = v[2]; dst[3] = v[3];
+#endif
+        };
+
+        int j = 0;
+        if constexpr (LUT_BITS * 4 <= 56) {
+            for (; j + 16 <= n; j += 16) {
+                if (bit_left < LUT_BITS * 4) {
+                    const int consumed = 64 - bit_left;
+                    const uint8_t* np = ptr + (consumed >> 3);
+                    if (__builtin_expect(np + 8 > end, 0)) break;
+                    ptr = np;
+                    const int bit_off = consumed & 7;
+                    uint64_t w;
+                    std::memcpy(&w, ptr, 8);
+                    buf = __builtin_bswap64(w) << bit_off;
+                    bit_left = 64 - bit_off;
+                }
+                const Entry e0 = lut[buf >> SHIFT]; buf <<= e0.length;
+                const Entry e1 = lut[buf >> SHIFT]; buf <<= e1.length;
+                const Entry e2 = lut[buf >> SHIFT]; buf <<= e2.length;
+                const Entry e3 = lut[buf >> SHIFT]; buf <<= e3.length;
+                bit_left -= (e0.length + e1.length + e2.length + e3.length);
+                store4(out + j,      vals[e0.symbol]);
+                store4(out + j + 4,  vals[e1.symbol]);
+                store4(out + j + 8,  vals[e2.symbol]);
+                store4(out + j + 12, vals[e3.symbol]);
+            }
+        }
+        for (; j < n; j += 4) {
+            if (bit_left < LUT_BITS) local_refill();
+            const Entry e = lut[buf >> SHIFT];
+            buf <<= e.length;
+            bit_left -= e.length;
+            const int8_t* v = vals[e.symbol];
+            if (__builtin_expect(j + 4 <= n, 1)) {
+                store4(out + j, v);
+            } else {
+                for (int k = 0; k < 4 && j + k < n; ++k) out[j + k] = v[k];
+            }
         }
 
         ptr_ = ptr;

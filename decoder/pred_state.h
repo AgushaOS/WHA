@@ -45,6 +45,12 @@ struct ModeState {
     std::vector<uint8_t>  prev_is_valid;
     std::vector<uint32_t> is_bi;
 
+    // Causal fixed-point EMA state for lossless CABAC IS prediction
+    std::vector<int16_t>  is_ema_r_x16;
+    std::vector<uint16_t> is_ema_var_x16;
+    std::vector<uint16_t> is_ema_inv_x256;
+    std::vector<uint8_t>  is_ema_valid;
+
     void ensure(int bands) {
         if ((int)prev_scale0.size() != bands) {
             prev_mode_ms.assign(bands, 0);
@@ -75,6 +81,11 @@ struct ModeState {
             prev_is_inv.assign(bands, std::array<uint8_t, 4>{});
             prev_is_valid.assign(bands, 0);
             is_bi.assign(bands, 0);
+
+            is_ema_r_x16.assign(bands, 7 * 16);
+            is_ema_var_x16.assign(bands, 24);
+            is_ema_inv_x256.assign(bands, 51);
+            is_ema_valid.assign(bands, 0);
 
             prev_scale_k_valid = false;
             prev_scale_k0_valid = false;

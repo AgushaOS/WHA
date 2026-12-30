@@ -25,6 +25,7 @@
 #include "pow_filter.h"
 #include "table.h"
 #include "kidx_huff.h"
+#include "entropy_models.h"
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -32,72 +33,36 @@
 float SBR_W0 = 1.0f;
 float SBR_W1 = 9.0f;
 
-struct IsHuffSym {
-    uint16_t code;
-    int8_t   sym;
-    uint8_t  len;
-};
-
 static constexpr int IS_TBL_LO = -7;
 static constexpr int IS_TBL_HI =  7;
-static constexpr int IS_TBL_N  = 15;
-static constexpr int IS_TBL_SLOTS = 8;
 
-static constexpr uint8_t IS_TBL_OFF[IS_TBL_SLOTS + 1] = {
-    0, 15, 22, 31, 39, 45, 53, 60, 67
+static inline int span_quad_pos_bits(int nq) {
+    int b = 0;
+    int v = nq - 1;
+    while (v > 0) { ++b; v >>= 1; }
+    return b;
+}
+
+struct PairHuffLutEntry {
+    int8_t  v0;
+    int8_t  v1;
+    uint8_t len;
+    uint8_t pad;
 };
 
-static constexpr IsHuffSym IS_TBL_SYMS[67] = {
-    {0x681, -7, 11}, {0x683, -6, 11}, {0x0D1, -5,  8}, {0x035, -4,  6}, {0x00C, -3,  4},
-    {0x003, -2,  3}, {0x000, -1,  2}, {0x002,  0,  2}, {0x007,  1,  3}, {0x002,  2,  3},
-    {0x01B,  3,  5}, {0x069,  4,  7}, {0x1A1,  5,  9}, {0x680,  6, 11}, {0x682,  7, 11},
-    {0x034, -3,  6}, {0x01B, -2,  5}, {0x007, -1,  3}, {0x000,  0,  1}, {0x002,  1,  2},
-    {0x00C,  2,  4}, {0x035,  3,  6},
-    {0x013, -4,  5}, {0x001, -3,  3}, {0x005, -2,  3}, {0x007, -1,  3}, {0x001,  0,  2},
-    {0x006,  1,  3}, {0x000,  2,  3}, {0x008,  3,  4}, {0x012,  4,  5},
-    {0x004, -3,  5}, {0x003, -2,  4}, {0x006, -1,  3}, {0x002,  0,  2}, {0x001,  1,  2},
-    {0x007,  2,  3}, {0x000,  3,  3}, {0x005,  4,  5},
-    {0x00D, -1,  4}, {0x000,  0,  2}, {0x001,  1,  2}, {0x002,  2,  2}, {0x007,  3,  3},
-    {0x00C,  4,  4},
-    {0x009, -5,  5}, {0x003, -4,  3}, {0x002, -3,  2}, {0x000, -2,  2}, {0x006, -1,  3},
-    {0x007,  0,  3}, {0x005,  1,  4}, {0x008,  4,  5},
-    {0x01C, -4,  5}, {0x006, -3,  3}, {0x000, -2,  2}, {0x001, -1,  2}, {0x002,  0,  2},
-    {0x00F,  1,  4}, {0x01D,  2,  5},
-    {0x000, -3,  4}, {0x001, -2,  3}, {0x005, -1,  3}, {0x003,  0,  2}, {0x001,  1,  2},
-    {0x004,  2,  3}, {0x001,  3,  4},
+struct QuadHuffEntry {
+    uint8_t symbol;
+    uint8_t length;
 };
 
-static constexpr uint8_t ACTIVE_HUFF_CODE[16] =
-    { 0x01, 0x05, 0x1A, 0x1B, 0x08, 0x26, 0x27, 0x19, 0x07, 0x12, 0x18, 0x00, 0x05, 0x03, 0x04, 0x01 };
+static PairHuffLutEntry g_huff_pair_lut[1 << PAIR_HUFF_MAX_LEN];
+static PairHuffLutEntry g_huff_pair25_lut[PAIR25_HUFF_TABLES][1 << PAIR25_HUFF_MAX_LEN];
+static PairHuffLutEntry g_huff_pair49_lut[PAIR49_HUFF_TABLES][1 << PAIR49_HUFF_MAX_LEN];
+static QuadHuffEntry    g_quad_lut[QUAD_HUFF_TABLES][1 << QUAD_HUFF_MAX_LEN];
+static int8_t           g_quad_sym_vals[81][4];
 
-static constexpr uint8_t ACTIVE_HUFF_LEN[16] =
-    { 1, 6, 7, 7, 7, 9, 9, 7, 5, 8, 7, 4, 5, 5, 5, 2 };
-
-static constexpr uint8_t MODE_MS_HUFF_CODE[16] =
-    { 0x01, 0x05, 0x00, 0x08, 0x01, 0x1D, 0x1C, 0x3E, 0x06, 0x4F, 0x12, 0x26, 0x1E, 0x4E, 0x7E, 0x7F };
-
-static constexpr uint8_t MODE_MS_HUFF_LEN[16] =
-    { 1, 4, 3, 5, 3, 6, 6, 7, 4, 8, 6, 7, 6, 8, 8, 8 };
-
-static constexpr uint8_t WPT_HUFF_SLOT_MAP[8] = { 0, 1, 2, 4, 5, 6, 7, 8 };
-
-static HuffLutEntry8 g_active_lut[1 << 7];
-static HuffLutEntry8 g_active_sub[1 << 2];
-static HuffLutEntry8 g_mode_ms_lut[1 << 6];
-static HuffLutEntry8 g_mode_ms_sub[2 * (1 << 2)];
-static HuffLutEntry8 g_huff_small_lut[1 << 4];
-static HuffLutEntry8 g_huff_large_lut[1 << 5];
-
-static constexpr uint16_t IS_LUT_OFF[IS_TBL_SLOTS] = { 0, 96, 160, 192, 224, 240, 272, 304 };
-static constexpr uint8_t  IS_LUT_BITS[IS_TBL_SLOTS] = { 6, 6, 5, 5, 4, 5, 5, 4 };
-static HuffLutEntry8 g_is_coeff_lut[320];
-
-static constexpr uint16_t KIDX_LUT_OFF[8]  = { 0, 72, 136, 168, 200, 264, 296, 360 };
-static constexpr uint8_t  KIDX_LUT_BITS[8] = { 6, 6, 5, 5, 6, 5, 6, 4 };
-static HuffLutEntry8 g_kidx_lut[376];
-
-static constexpr uint16_t WPT_LUT_OFF[WPT_COEFF_HUFF_SLOTS] = { 0, 16, 80, 88, 104, 360, 368, 384 };
-static HuffLutEntry8 g_wpt_lut[416];
+static HuffLutEntry8 g_kidx_lut[KIDX_COEFF_HUFF_SLOTS][1 << KIDX_HUFF_MAX_LEN];
+static HuffLutEntry8 g_wpt_lut[WPT_COEFF_HUFF_SLOTS][1 << 9];
 
 static inline void fill_prefix_lut_dyn(HuffLutEntry8* lut, int bits, int sym, int code, int len) {
     const int prefix = code << (bits - len);
@@ -114,225 +79,185 @@ static void build_huffman_luts()
     if (built) return;
     built = true;
 
-    std::memset(g_active_lut, 0, sizeof(g_active_lut));
-    std::memset(g_active_sub, 0, sizeof(g_active_sub));
-    for (int sym = 0; sym < 16; ++sym) {
-        const int len = ACTIVE_HUFF_LEN[sym];
-        const int code = ACTIVE_HUFF_CODE[sym];
-        if (len <= 7) {
-            fill_prefix_lut_dyn(g_active_lut, 7, sym, code, len);
-        } else {
-            const int rem = len - 7;
-            fill_prefix_lut_dyn(g_active_sub, 2, sym, code & ((1 << rem) - 1), rem);
-        }
-    }
-
-    std::memset(g_mode_ms_lut, 0, sizeof(g_mode_ms_lut));
-    std::memset(g_mode_ms_sub, 0, sizeof(g_mode_ms_sub));
-    g_mode_ms_lut[19].symbol = 0;
-    g_mode_ms_lut[31].symbol = 4;
-    for (int sym = 0; sym < 16; ++sym) {
-        const int len = MODE_MS_HUFF_LEN[sym];
-        const int code = MODE_MS_HUFF_CODE[sym];
-        if (len <= 6) {
-            fill_prefix_lut_dyn(g_mode_ms_lut, 6, sym, code, len);
-        } else {
-            const int rem = len - 6;
-            const int pfx = code >> rem;
-            const int sub_off = (pfx == 19) ? 0 : 4;
-            fill_prefix_lut_dyn(g_mode_ms_sub + sub_off, 2, sym, code & ((1 << rem) - 1), rem);
-        }
-    }
-
-    (void)get_is_inv_huff_lut();
-
-    std::memset(g_is_coeff_lut, 0, sizeof(g_is_coeff_lut));
-    for (int t = 0; t < IS_TBL_SLOTS; ++t) {
-        HuffLutEntry8* base = g_is_coeff_lut + IS_LUT_OFF[t];
-        const int bits = IS_LUT_BITS[t];
-        for (int i = IS_TBL_OFF[t]; i < IS_TBL_OFF[t + 1]; ++i) {
-            const int len = IS_TBL_SYMS[i].len;
-            const int code = IS_TBL_SYMS[i].code;
-            const int sym = IS_TBL_SYMS[i].sym;
-            if (len <= bits) {
-                fill_prefix_lut_dyn(base, bits, sym, code, len);
-            } else {
-                const int rem = len - 6;
-                fill_prefix_lut_dyn(base + 64, 5, sym, code & ((1 << rem) - 1), rem);
-            }
-        }
-    }
-
     std::memset(g_kidx_lut, 0, sizeof(g_kidx_lut));
-    for (int s = 0; s < 8; ++s) {
-        HuffLutEntry8* base = g_kidx_lut + KIDX_LUT_OFF[s];
-        const int bits = KIDX_LUT_BITS[s];
+    for (int s = 0; s < KIDX_COEFF_HUFF_SLOTS; ++s) {
         for (int i = KIDX_HUFF_SLOT_OFF[s]; i < KIDX_HUFF_SLOT_OFF[s + 1]; ++i) {
-            const int len = KIDX_COEFF_HUFF_SYMS[i].len;
-            const int code = KIDX_COEFF_HUFF_SYMS[i].code;
-            const int sym = KIDX_COEFF_HUFF_SYMS[i].sym;
-            if (len <= bits) {
-                fill_prefix_lut_dyn(base, bits, sym, code, len);
-            } else {
-                const int rem = len - 6;
-                fill_prefix_lut_dyn(base + 64, 3, sym, code & ((1 << rem) - 1), rem);
-            }
+            const KidxHuffSym& e = KIDX_COEFF_HUFF_SYMS[i];
+            fill_prefix_lut_dyn(g_kidx_lut[s], KIDX_HUFF_MAX_LEN, e.sym, e.code, e.len);
         }
     }
 
     std::memset(g_wpt_lut, 0, sizeof(g_wpt_lut));
     for (int slot = 0; slot < WPT_COEFF_HUFF_SLOTS; ++slot) {
         const WptHuffSlotDesc& d = WPT_COEFF_HUFF_SLOT[slot];
-        HuffLutEntry8* base = g_wpt_lut + WPT_LUT_OFF[slot];
         for (int sym = d.lo; sym <= d.hi; ++sym) {
             const int idx = d.offset + (sym - d.lo);
             const int len = WPT_COEFF_HUFF_LEN[idx];
             if (len > 0)
-                fill_prefix_lut_dyn(base, d.max_len, sym, WPT_COEFF_HUFF_CODE[idx], len);
+                fill_prefix_lut_dyn(g_wpt_lut[slot], d.max_len, sym, WPT_COEFF_HUFF_CODE[idx], len);
         }
     }
 
-    static constexpr int8_t  sm_sym[5]  = { -2, -1, 0, 1, 2 };
-    static constexpr uint8_t sm_code[5] = { 0x5, 0x3, 0x1, 0x0, 0x4 };
-    static constexpr uint8_t sm_len[5]  = { 4, 3, 1, 2, 4 };
-    std::memset(g_huff_small_lut, 0, sizeof(g_huff_small_lut));
-    for (int i = 0; i < 5; ++i)
-        fill_prefix_lut_dyn(g_huff_small_lut, 4, sm_sym[i], sm_code[i], sm_len[i]);
-
-    static constexpr int8_t  lg_sym[7]  = { -3, -2, -1, 0, 1, 2, 3 };
-    static constexpr uint8_t lg_code[7] = { 0x15, 0x04, 0x07, 0x00, 0x06, 0x0B, 0x14 };
-    static constexpr uint8_t lg_len[7]  = { 5, 3, 3, 1, 3, 4, 5 };
-    std::memset(g_huff_large_lut, 0, sizeof(g_huff_large_lut));
-    for (int i = 0; i < 7; ++i)
-        fill_prefix_lut_dyn(g_huff_large_lut, 5, lg_sym[i], lg_code[i], lg_len[i]);
-}
-
-static inline int decode_is_coeff_with_table(BitReaderMSB& r, int table_idx)
-{
-    const HuffLutEntry8* base = g_is_coeff_lut + IS_LUT_OFF[table_idx];
-    const int bits = IS_LUT_BITS[table_idx];
-    const uint32_t pfx = r.peek_bits(bits);
-    const HuffLutEntry8 e = base[pfx];
-    if (__builtin_expect(e.length != 0, 1)) {
-        r.skip_bits(e.length);
-        return e.symbol;
-    }
-    if (table_idx == 0 && pfx == 52u) {
-        r.skip_bits(6);
-        const HuffLutEntry8 e2 = base[64 + r.peek_bits(5)];
-        if (__builtin_expect(e2.length != 0, 1)) {
-            r.skip_bits(e2.length);
-            return e2.symbol;
+    std::memset(g_huff_pair_lut, 0, sizeof(g_huff_pair_lut));
+    for (int i = 0; i < 9; ++i) {
+        const int len = PAIR_HUFF_LEN[i];
+        const int prefix = static_cast<int>(PAIR_HUFF_CODE[i]) << (PAIR_HUFF_MAX_LEN - len);
+        const int cnt = 1 << (PAIR_HUFF_MAX_LEN - len);
+        const int8_t v0 = static_cast<int8_t>(i / 3 - 1);
+        const int8_t v1 = static_cast<int8_t>(i % 3 - 1);
+        for (int s = 0; s < cnt; ++s) {
+            g_huff_pair_lut[prefix + s] = { v0, v1, static_cast<uint8_t>(len), 0 };
         }
     }
-    throw std::runtime_error("Invalid Huffman code for IS coeff");
+
+    for (int sym = 0; sym < 81; ++sym) {
+        g_quad_sym_vals[sym][0] = static_cast<int8_t>((sym / 27) - 1);
+        g_quad_sym_vals[sym][1] = static_cast<int8_t>(((sym / 9) % 3) - 1);
+        g_quad_sym_vals[sym][2] = static_cast<int8_t>(((sym / 3) % 3) - 1);
+        g_quad_sym_vals[sym][3] = static_cast<int8_t>((sym % 3) - 1);
+    }
+
+    std::memset(g_quad_lut, 0, sizeof(g_quad_lut));
+    for (int t = 0; t < QUAD_HUFF_TABLES; ++t) {
+        for (int sym = 0; sym < 81; ++sym) {
+            const int l = QUAD_HUFF_LEN[t][sym];
+            const int c = QUAD_HUFF_CODE[t][sym];
+            const int first = c << (QUAD_HUFF_MAX_LEN - l);
+            const int cnt = 1 << (QUAD_HUFF_MAX_LEN - l);
+            for (int k = 0; k < cnt; ++k)
+                g_quad_lut[t][first + k] = { static_cast<uint8_t>(sym), static_cast<uint8_t>(l) };
+        }
+    }
+
+    std::memset(g_huff_pair25_lut, 0, sizeof(g_huff_pair25_lut));
+    for (int t = 0; t < PAIR25_HUFF_TABLES; ++t) {
+        for (int i = 0; i < 25; ++i) {
+            const int len = PAIR25_HUFF_LEN[t][i];
+            const int prefix = static_cast<int>(PAIR25_HUFF_CODE[t][i]) << (PAIR25_HUFF_MAX_LEN - len);
+            const int cnt = 1 << (PAIR25_HUFF_MAX_LEN - len);
+            const int8_t v0 = static_cast<int8_t>(i / 5 - 2);
+            const int8_t v1 = static_cast<int8_t>(i % 5 - 2);
+            for (int s = 0; s < cnt; ++s) {
+                g_huff_pair25_lut[t][prefix + s] = { v0, v1, static_cast<uint8_t>(len), 0 };
+            }
+        }
+    }
+
+    std::memset(g_huff_pair49_lut, 0, sizeof(g_huff_pair49_lut));
+    for (int t = 0; t < PAIR49_HUFF_TABLES; ++t) {
+        for (int i = 0; i < 49; ++i) {
+            const int len = PAIR49_HUFF_LEN[t][i];
+            const int prefix = static_cast<int>(PAIR49_HUFF_CODE[t][i]) << (PAIR49_HUFF_MAX_LEN - len);
+            const int cnt = 1 << (PAIR49_HUFF_MAX_LEN - len);
+            const int8_t v0 = static_cast<int8_t>(i / 7 - 3);
+            const int8_t v1 = static_cast<int8_t>(i % 7 - 3);
+            for (int s = 0; s < cnt; ++s) {
+                g_huff_pair49_lut[t][prefix + s] = { v0, v1, static_cast<uint8_t>(len), 0 };
+            }
+        }
+    }
 }
 
-static inline int huffman_decode_is_inv(BitReaderMSB& r) {
-    const HuffLutEntry8 e = get_is_inv_huff_lut()[r.peek_bits(7)];
-    if (__builtin_expect(e.length == 0, 0))
-        throw std::runtime_error("Invalid Huffman code for IS inversion");
-    r.skip_bits(e.length);
-    return e.symbol;
+struct ParamHuffDec {
+    HuffDec<HUFF_LONG_LEN> scale[SCALE_MODES][HUFF_CTX];
+    HuffDec<9>             mode_ms;
+    HuffDec<9>             active;
+    ParamHuffDec() {
+        for (int m = 0; m < SCALE_MODES; ++m)
+            for (int c = 0; c < HUFF_CTX; ++c) scale[m][c].build(SCALE_HUFF_LEN[m][c]);
+        mode_ms.build(MODE_MS_HUFF_LEN);
+        active.build(ACTIVE_HUFF_LEN);
+    }
+};
+static const ParamHuffDec g_param_huff;
+
+template <int BITS>
+static inline int huff_decode(BitReaderMSB& r, const HuffDec<BITS>& t) {
+    const uint16_t e = t.e[r.peek_bits(BITS)];
+    if (__builtin_expect((e >> 8) == 0, 0))
+        throw std::runtime_error("Invalid parameter Huffman code");
+    r.skip_bits(e >> 8);
+    return e & 0xFF;
 }
 
 static inline int huffman_decode_active(BitReaderMSB& r) {
-    const uint32_t pfx = r.peek_bits(7);
-    const HuffLutEntry8 e = g_active_lut[pfx];
-    if (__builtin_expect(e.length != 0, 1)) {
-        r.skip_bits(e.length);
-        return e.symbol;
-    }
-    if (__builtin_expect(pfx == 9u, 1)) {
-        r.skip_bits(7);
-        const HuffLutEntry8 e2 = g_active_sub[r.peek_bits(2)];
-        if (__builtin_expect(e2.length != 0, 1)) {
-            r.skip_bits(e2.length);
-            return e2.symbol;
-        }
-    }
-    throw std::runtime_error("Invalid Huffman code for active mask");
+    return huff_decode(r, g_param_huff.active);
 }
 
 static inline int huffman_decode_mode_ms(BitReaderMSB& r) {
-    const uint32_t pfx = r.peek_bits(6);
-    const HuffLutEntry8 e = g_mode_ms_lut[pfx];
-    if (__builtin_expect(e.length != 0, 1)) {
-        r.skip_bits(e.length);
-        return e.symbol;
-    }
-    if (__builtin_expect(pfx == 19u || pfx == 31u, 1)) {
-        r.skip_bits(6);
-        const HuffLutEntry8 e2 = g_mode_ms_sub[static_cast<int>(e.symbol) + r.peek_bits(2)];
-        if (__builtin_expect(e2.length != 0, 1)) {
-            r.skip_bits(e2.length);
-            return e2.symbol;
-        }
-    }
-    throw std::runtime_error("Invalid Huffman code for mode_ms");
+    return huff_decode(r, g_param_huff.mode_ms);
 }
 
-static inline void decode_huffman_small_vec(BitReaderMSB& r, int32_t* out, int n) {
-    r.decode_huff_lut_vec<4>(g_huff_small_lut, out, n);
+static inline void decode_huffman_pair_vec(BitReaderMSB& r, int32_t* out, int n) {
+    r.decode_pair_lut_vec<PAIR_HUFF_MAX_LEN>(g_huff_pair_lut, out, n);
 }
 
-static inline void decode_huffman_large_vec(BitReaderMSB& r, int32_t* out, int n) {
-    r.decode_huff_lut_vec<5>(g_huff_large_lut, out, n);
+static inline void decode_huffman_quad_vec(BitReaderMSB& r, int tbl_idx, int32_t* out, int n) {
+    r.decode_quad_flat_vec<QUAD_HUFF_MAX_LEN>(g_quad_lut[tbl_idx], g_quad_sym_vals, out, n);
 }
 
-static inline int decode_kidx_huff(BitReaderMSB& r, int slot) {
-    const HuffLutEntry8* base = g_kidx_lut + KIDX_LUT_OFF[slot];
-    const int bits = KIDX_LUT_BITS[slot];
-    const uint32_t pfx = r.peek_bits(bits);
-    const HuffLutEntry8 e = base[pfx];
-    if (__builtin_expect(e.length != 0, 1)) {
-        r.skip_bits(e.length);
-        return e.symbol;
+static inline void decode_huffman_span_quad_vec(BitReaderMSB& r, int32_t* out, int n) {
+    if (n <= 0) return;
+    std::memset(out, 0, static_cast<size_t>(n) * sizeof(int32_t));
+    const int nq = (n + 3) >> 2;
+    const int pb = span_quad_pos_bits(nq);
+    int first = 0, last = 0;
+    if (pb > 0) {
+        first = static_cast<int>(r.read_bits(pb));
+        last  = static_cast<int>(r.read_bits(pb));
     }
-    if (slot == 0 && pfx == 58u) {
-        r.skip_bits(6);
-        const HuffLutEntry8 e2 = base[64 + r.peek_bits(3)];
-        if (__builtin_expect(e2.length != 0, 1)) {
-            r.skip_bits(e2.length);
-            return e2.symbol;
-        }
+    if (first > last) return;
+    if (last >= nq)
+        throw std::runtime_error("Invalid span-quad bounds");
+    const int start = first << 2;
+    const int span_samples = std::min(n - start, (last - first + 1) << 2);
+    decode_huffman_quad_vec(r, 3, out + start, span_samples);
+}
+
+static inline void decode_huffman_pair25_vec(BitReaderMSB& r, int tbl_idx, int32_t* out, int n) {
+    r.decode_pair_lut_vec<PAIR25_HUFF_MAX_LEN>(g_huff_pair25_lut[tbl_idx], out, n);
+}
+
+static inline void decode_huffman_span_pair25_vec(BitReaderMSB& r, int32_t* out, int n) {
+    if (n <= 0) return;
+    std::memset(out, 0, static_cast<size_t>(n) * sizeof(int32_t));
+    const int np = (n + 1) >> 1;
+    const int pb = span_quad_pos_bits(np);
+    int first = 0, last = 0;
+    if (pb > 0) {
+        first = static_cast<int>(r.read_bits(pb));
+        last  = static_cast<int>(r.read_bits(pb));
     }
-    throw std::runtime_error("Invalid kidx Huffman code");
+    if (first > last) return;
+    if (last >= np)
+        throw std::runtime_error("Invalid span-pair25 bounds");
+    const int start = first << 1;
+    const int span_samples = std::min(n - start, (last - first + 1) << 1);
+    decode_huffman_pair25_vec(r, 3, out + start, span_samples);
+}
+
+static inline void decode_huffman_pair49_vec(BitReaderMSB& r, int tbl_idx, int32_t* out, int n) {
+    r.decode_pair_lut_vec<PAIR49_HUFF_MAX_LEN>(g_huff_pair49_lut[tbl_idx], out, n);
 }
 
 static inline void decode_kidx_huff_vec(BitReaderMSB& r, size_t n, int slot,
                                         std::vector<uint32_t>& out) {
     out.resize(n);
-    const HuffLutEntry8* base = g_kidx_lut + KIDX_LUT_OFF[slot];
-    const int bits = KIDX_LUT_BITS[slot];
-    for (size_t i = 0; i < n; ++i) {
-        const uint32_t pfx = r.peek_bits(bits);
-        const HuffLutEntry8 e = base[pfx];
-        if (__builtin_expect(e.length != 0, 1)) {
-            r.skip_bits(e.length);
-            out[i] = static_cast<uint32_t>(e.symbol);
-        } else if (slot == 0 && pfx == 58u) {
-            r.skip_bits(6);
-            const HuffLutEntry8 e2 = base[64 + r.peek_bits(3)];
-            if (__builtin_expect(e2.length == 0, 0))
-                throw std::runtime_error("Invalid kidx Huffman code");
-            r.skip_bits(e2.length);
-            out[i] = static_cast<uint32_t>(e2.symbol);
-        } else {
-            throw std::runtime_error("Invalid kidx Huffman code");
-        }
-    }
+    if (!r.decode_kidx_lut_vec<KIDX_HUFF_MAX_LEN>(g_kidx_lut[slot], out.data(), n))
+        throw std::runtime_error("Invalid kidx Huffman code");
 }
 
 static inline void decode_wpt_huff_vec(BitReaderMSB& r, int slot,
                                        int32_t* out, int n) {
-    const HuffLutEntry8* lut = g_wpt_lut + WPT_LUT_OFF[slot];
+    const HuffLutEntry8* lut = g_wpt_lut[slot];
     switch (WPT_COEFF_HUFF_SLOT[slot].max_len) {
         case 3: r.decode_huff_lut_vec<3>(lut, out, n); break;
         case 4: r.decode_huff_lut_vec<4>(lut, out, n); break;
         case 5: r.decode_huff_lut_vec<5>(lut, out, n); break;
         case 6: r.decode_huff_lut_vec<6>(lut, out, n); break;
-        default: r.decode_huff_lut_vec<8>(lut, out, n); break;
+        case 7: r.decode_huff_lut_vec<7>(lut, out, n); break;
+        case 8: r.decode_huff_lut_vec<8>(lut, out, n); break;
+        default: r.decode_huff_lut_vec<9>(lut, out, n); break;
     }
 }
 
@@ -412,8 +337,8 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
     uint32_t block_count = read_u32(f);
     float    target_kbps = read_f32(f);
     uint8_t  block_format_version = read_u8(f);
-    if (block_format_version != 42)
-        throw std::runtime_error("Unsupported block format version (only v42 supported)");
+    if (block_format_version != 44)
+        throw std::runtime_error("Unsupported block format version (only v44 supported)");
 
     uint32_t total_frames = read_u32(f);
 
@@ -459,6 +384,7 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
 
     PWPT wpt;
     ModeState long_state, short_state;
+    CabacState cabac;
     bool stereo = (num_channels == 2);
 
     std::unique_ptr<PowCodec> pow_dec;
@@ -510,12 +436,10 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
     std::vector<int> idx_list_scratch;
     std::vector<uint32_t> k_sub_vals0, k_sub_vals1, kidx_changed_scratch;
     std::vector<uint8_t> kidx_reuse_scratch;
-    std::vector<int> is_coeff_scratch;
     k_sub_vals0.reserve(32);
     k_sub_vals1.reserve(32);
     kidx_changed_scratch.reserve(32);
     kidx_reuse_scratch.reserve(32);
-    is_coeff_scratch.reserve(128);
 
     auto write_samples = [&](const std::vector<float>& samples) {
         if (samples.empty()) return;
@@ -602,26 +526,32 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
 
         int sbr_end = (decoder_enable_sbr && block_is_full)
                       ? (16 * expected_band_count / 16) : 0;
+        const bool use_is_blk = decoder_enable_is && stereo && (target_kbps < 510.0f) &&
+                                (get_is_start_band(target_kbps, total_bands) < expected_band_count);
+        const int pan_start_blk = pan_sbr_start(target_kbps, num_channels, sbr_end > 0,
+                                                use_is_blk, expected_band_count);
+        const int mask_band_count = (pan_start_blk < expected_band_count)
+            ? pan_start_blk : expected_band_count;
 
-        mode_ms.resize(expected_band_count);
-        active0.resize(expected_band_count);
-        if (stereo) active1.resize(expected_band_count);
+        mode_ms.assign(expected_band_count, 0);
+        active0.assign(expected_band_count, 0);
+        if (stereo) active1.assign(expected_band_count, 0);
 
         auto decode_full_mask = [&](std::vector<uint8_t>& out,
                                     const std::vector<uint8_t>& prev,
                                     auto decode_nibble) {
             if (can_state_pred) {
                 if (payload_reader.read_bits(1) != 0) {
-                    for (int i = 0; i < expected_band_count; ++i)
+                    for (int i = 0; i < mask_band_count; ++i)
                         out[i] = (i < (int)prev.size() && prev[i]) ? 1 : 0;
                     return;
                 }
                 const bool use_xor = payload_reader.read_bits(1) != 0;
-                for (int i = 0; i < expected_band_count; i += 4) {
+                for (int i = 0; i < mask_band_count; i += 4) {
                     const int nibble = decode_nibble(payload_reader);
                     for (int s = 0; s < 4; ++s) {
                         const int idx = i + s;
-                        if (idx < expected_band_count) {
+                        if (idx < mask_band_count) {
                             uint8_t bit = static_cast<uint8_t>((nibble >> (3 - s)) & 1);
                             if (use_xor && idx < (int)prev.size())
                                 bit ^= prev[idx];
@@ -631,14 +561,14 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                 }
             } else {
                 if (payload_reader.read_bits(1) != 0) {
-                    std::fill_n(out.begin(), expected_band_count, (uint8_t)0);
+                    std::fill_n(out.begin(), mask_band_count, (uint8_t)0);
                     return;
                 }
-                for (int i = 0; i < expected_band_count; i += 4) {
+                for (int i = 0; i < mask_band_count; i += 4) {
                     const int nibble = decode_nibble(payload_reader);
                     for (int s = 0; s < 4; ++s) {
                         const int idx = i + s;
-                        if (idx < expected_band_count)
+                        if (idx < mask_band_count)
                             out[idx] = static_cast<uint8_t>((nibble >> (3 - s)) & 1);
                     }
                 }
@@ -653,7 +583,7 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
             auto& idx_list = idx_list_scratch;
             idx_list.clear();
             for (int i = 0; i < expected_band_count; ++i) {
-                bool is_is_band = decoder_enable_is && (i >= is_start) && !mode_ms[i];
+                bool is_is_band = use_is_blk && (i >= is_start) && !mode_ms[i];
                 if (!is_is_band) idx_list.push_back(i);
             }
             const int non_is_count = (int)idx_list.size();
@@ -706,101 +636,54 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         steps0.assign(expected_band_count, 0.0f);
         steps1.assign(expected_band_count, 0.0f);
 
-        int k_scale0 = pred_state.prev_scale_k0;
-        int k_scale1 = pred_state.prev_scale_k1;
-        bool k_scale0_coded = false, k_scale1_coded = false;
-
         auto decode_scales_batch = [&](
             std::vector<float>& steps,
             const std::vector<uint8_t>& active,
             int active_count,
-            const int ch,
-            int& k_out,
-            bool& k_coded_out)
+            const int ch)
         {
             if (active_count == 0) return;
 
             std::vector<uint32_t>& prev_scale = ch ? pred_state.prev_scale1 : pred_state.prev_scale0;
-            const bool all_zero = payload_reader.read_bits(1) != 0;
-            int sc_mode = 0;
-            int k_scale = 0;
-            if (!all_zero) {
-                if (active_count > 1 && payload_reader.read_bits(1) != 0)
-                    sc_mode = payload_reader.read_bits(1) != 0 ? 2 : 1;
-                const bool has_prev_k = ch ? pred_state.prev_scale_k1_valid : pred_state.prev_scale_k0_valid;
-                const int prev_k = ch ? pred_state.prev_scale_k1 : pred_state.prev_scale_k0;
-                if (has_prev_k) {
-                    if (payload_reader.read_bits(1) != 0)
-                        k_scale = prev_k;
-                    else
-                        k_scale = static_cast<int>(payload_reader.read_bits(3));
-                } else {
-                    k_scale = static_cast<int>(payload_reader.read_bits(3));
-                }
-                k_out = k_scale;
-                k_coded_out = true;
-            }
+            int mode = 1;
+            if (active_count > 1 && payload_reader.read_bits(1) != 0)
+                mode = payload_reader.read_bits(1) == 0 ? 0 : 2;
 
+            AdaptiveState ac;
+            ScaleTrend trend;
             int pos = 0;
-            uint32_t prev_f = 0;
-            int32_t prev_dt = 0;
+            int prev_f = 0, prev_f_bits = QUANT_BITS_MAX, prev_f_band = 0;
             for (int i = 0; i < expected_band_count; ++i) {
                 if (!active[i]) continue;
-                const uint32_t val = all_zero ? 0u : payload_reader.read_rice_sym(k_scale);
-                const int sb = get_scale_bits(i);
-                const int max_idx = (1 << sb) - 1;
+                const int bits = scale_bits(i, expected_band_count);
                 const bool hp = pred_state.has_scale(ch, i);
-                int32_t v = 0;
-
-                if (sc_mode == 0) {
-                    if (hp) {
-                        v = static_cast<int32_t>(prev_scale[i]) + zigzag_decode(val);
-                    } else if (pos > 0) {
-                        v = static_cast<int32_t>(prev_f) + zigzag_decode(val);
-                    } else {
-                        v = static_cast<int32_t>(val);
-                    }
-                } else if (sc_mode == 1) {
-                    if (pos == 0) {
-                        v = hp ? (static_cast<int32_t>(prev_scale[i]) + zigzag_decode(val))
-                               : static_cast<int32_t>(val);
-                    } else {
-                        v = static_cast<int32_t>(prev_f) + zigzag_decode(val);
-                    }
+                const int pt = hp ? static_cast<int>(prev_scale[i]) : 0;
+                int v;
+                if (!hp && pos == 0) {
+                    v = static_cast<int>(payload_reader.read_bits(bits));
                 } else {
-                    if (pos == 0) {
-                        if (hp) {
-                            const int32_t dt = zigzag_decode(val);
-                            v = static_cast<int32_t>(prev_scale[i]) + dt;
-                            prev_dt = dt;
-                        } else {
-                            v = static_cast<int32_t>(val);
-                            prev_dt = 0;
-                        }
-                    } else {
-                        if (hp) {
-                            const int32_t dt = prev_dt + zigzag_decode(val);
-                            v = static_cast<int32_t>(prev_scale[i]) + dt;
-                            prev_dt = dt;
-                        } else {
-                            v = static_cast<int32_t>(prev_f) + zigzag_decode(val);
-                        }
-                    }
+                    const int p = hp ? trend.predict(SCALE_WEIGHT[mode], pt, bits)
+                                     : wpt_gain_pred_idx(prev_f, prev_f_bits, prev_f_band, bits, i, expected_band_count);
+                    const int sym = huff_decode(payload_reader, g_param_huff.scale[mode][ac.ctx(SCALE_CTX)]);
+                    const uint32_t u = SCALE_BUCKETS.base[sym] +
+                        static_cast<uint32_t>(payload_reader.read_bits(SCALE_BUCKETS.extra[sym]));
+                    ac.update(u);
+                    v = std::clamp(p + zigzag_decode(u), 0, (1 << bits) - 1);
                 }
-
-                if (v < 0) v = 0;
-                if (v > max_idx) v = max_idx;
+                if (hp) trend.update(v, pt, bits);
                 const uint32_t idx = static_cast<uint32_t>(v);
-                steps[i] = idx_to_step(idx, sb);
+                steps[i] = idx_to_step(idx, bits);
                 if (i < (int)prev_scale.size()) pred_state.set_scale(ch, i, idx, bi);
-                prev_f = idx;
+                prev_f = v;
+                prev_f_bits = bits;
+                prev_f_band = i;
                 ++pos;
             }
         };
 
-        decode_scales_batch(steps0, active0, active_count0, 0, k_scale0, k_scale0_coded);
+        decode_scales_batch(steps0, active0, active_count0, 0);
         if (stereo)
-            decode_scales_batch(steps1, active1, active_count1, 1, k_scale1, k_scale1_coded);
+            decode_scales_batch(steps1, active1, active_count1, 1);
 
         if (step_multiplier != 1.0f) {
             for (float& s : steps0) s *= step_multiplier;
@@ -815,10 +698,8 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                 throw std::runtime_error("Invalid kidx Huffman slot");
             if (slot == 0 && payload_reader.read_bits(1) != 0) {
                 out.resize(n);
-                for (size_t i = 0; i < n; ++i) {
-                    const uint32_t c = static_cast<uint32_t>(payload_reader.read_bits(4));
-                    out[i] = (c >= 9u) ? (c + 1u) : c;
-                }
+                for (size_t i = 0; i < n; ++i)
+                    out[i] = static_cast<uint32_t>(payload_reader.read_bits(4));
             } else {
                 decode_kidx_huff_vec(payload_reader, n, slot, out);
             }
@@ -845,6 +726,13 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                                         (payload_reader.read_bits(1) != 0);
             if (!use_prediction) {
                 decode_kidx_list(static_cast<size_t>(active_count), values);
+                return;
+            }
+
+            const bool can_all_same = (valid_count == active_count) && (valid_count <= 7);
+            if (can_all_same && payload_reader.read_bits(1) != 0) {
+                for (int band = 0; band < expected_band_count; ++band)
+                    if (active[band]) values.push_back(previous_modes[band]);
                 return;
             }
 
@@ -891,37 +779,43 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         ch0_bands.resize(expected_band_count);
         ch1_bands.resize(expected_band_count);
 
+        auto decode_wpt_band = [&](uint32_t sym, int32_t* out, int n) {
+            if (sym == 0) {
+                decode_huffman_pair_vec(payload_reader, out, n);
+            } else if (sym <= 3) {
+                decode_huffman_quad_vec(payload_reader, static_cast<int>(sym - 1), out, n);
+            } else if (sym == 4) {
+                decode_huffman_span_quad_vec(payload_reader, out, n);
+            } else if (sym <= 7) {
+                decode_huffman_pair25_vec(payload_reader, static_cast<int>(sym - 5), out, n);
+            } else if (sym == 8) {
+                decode_huffman_pair49_vec(payload_reader, 0, out, n);
+            } else if (sym == 9) {
+                decode_wpt_huff_vec(payload_reader, 0, out, n);
+            } else if (sym == 10) {
+                decode_huffman_pair49_vec(payload_reader, 1, out, n);
+            } else if (sym == 11) {
+                decode_huffman_span_pair25_vec(payload_reader, out, n);
+            } else if (sym <= 18) {
+                int k_rice = static_cast<int>(sym) - 12;
+                if (k_rice < 0) throw std::runtime_error("Invalid k_rice");
+                if (k_rice > 7) k_rice = 7;
+                payload_reader.decode_rice_signed_vec(out, n, k_rice);
+            } else if (sym <= 22) {
+                decode_wpt_huff_vec(payload_reader, static_cast<int>(sym) - 18, out, n);
+            } else {
+                throw std::runtime_error("Invalid WPT band mode");
+            }
+        };
+
         int k_idx0 = 0;
         for (int i = 0; i < expected_band_count; ++i) {
             if (!active0[i]) continue;
             if (k_idx0 >= (int)k_sub_vals0.size())
                 throw std::runtime_error("k_sub_vals0 OOB");
             uint32_t sym = k_sub_vals0[k_idx0++];
-
-            bool is_huff_small = false, is_huff_large = false, is_wpt = false;
-            int  wpt_slot = 0;
-            int  k_rice = 0;
-            if      (sym == 0)   is_huff_small = true;
-            else if (sym == 1)   is_huff_large = true;
-            else if (sym < 10) { is_wpt = true; wpt_slot = WPT_HUFF_SLOT_MAP[sym - 2]; }
-            else                 k_rice = (int)sym - 10;
-
-            if (is_huff_small) {
-                quant0[i].resize(band_shapes[i]);
-                decode_huffman_small_vec(payload_reader, quant0[i].data(), band_shapes[i]);
-            } else if (is_huff_large) {
-                quant0[i].resize(band_shapes[i]);
-                decode_huffman_large_vec(payload_reader, quant0[i].data(), band_shapes[i]);
-            } else if (is_wpt) {
-                quant0[i].resize(band_shapes[i]);
-                decode_wpt_huff_vec(payload_reader, wpt_slot,
-                                    quant0[i].data(), band_shapes[i]);
-            } else {
-                if (k_rice < 0) throw std::runtime_error("Invalid k_rice");
-                if (k_rice > 7) k_rice = 7;
-                quant0[i].resize(band_shapes[i]);
-                payload_reader.decode_rice_signed_vec(quant0[i].data(), band_shapes[i], k_rice);
-            }
+            quant0[i].resize(band_shapes[i]);
+            decode_wpt_band(sym, quant0[i].data(), band_shapes[i]);
         }
 
         if (stereo) {
@@ -931,31 +825,8 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                 if (k_idx1 >= (int)k_sub_vals1.size())
                     throw std::runtime_error("k_sub_vals1 OOB");
                 uint32_t sym = k_sub_vals1[k_idx1++];
-
-                bool is_huff_small = false, is_huff_large = false, is_wpt = false;
-                int  wpt_slot = 0;
-                int  k_rice = 0;
-                if      (sym == 0)   is_huff_small = true;
-                else if (sym == 1)   is_huff_large = true;
-                else if (sym < 10) { is_wpt = true; wpt_slot = WPT_HUFF_SLOT_MAP[sym - 2]; }
-                else                 k_rice = (int)sym - 10;
-
-                if (is_huff_small) {
-                    quant1[i].resize(band_shapes[i]);
-                    decode_huffman_small_vec(payload_reader, quant1[i].data(), band_shapes[i]);
-                } else if (is_huff_large) {
-                    quant1[i].resize(band_shapes[i]);
-                    decode_huffman_large_vec(payload_reader, quant1[i].data(), band_shapes[i]);
-                } else if (is_wpt) {
-                    quant1[i].resize(band_shapes[i]);
-                    decode_wpt_huff_vec(payload_reader, wpt_slot,
-                                        quant1[i].data(), band_shapes[i]);
-                } else {
-                    if (k_rice < 0) throw std::runtime_error("Invalid k_rice");
-                    if (k_rice > 7) k_rice = 7;
-                    quant1[i].resize(band_shapes[i]);
-                    payload_reader.decode_rice_signed_vec(quant1[i].data(), band_shapes[i], k_rice);
-                }
+                quant1[i].resize(band_shapes[i]);
+                decode_wpt_band(sym, quant1[i].data(), band_shapes[i]);
             }
         }
 
@@ -964,205 +835,49 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         is_use_segmented.assign(expected_band_count, 0);
 
         bool is_used = false;
-        if (decoder_enable_is && stereo && target_kbps < 510.0f) {
-            int is_start = get_is_start_band(target_kbps, total_bands);
-            if (is_start < expected_band_count) {
-                auto& is_indices = idx_list_scratch;
-                is_indices.clear();
-                for (int i = is_start; i < expected_band_count; ++i)
-                    if (!mode_ms[i]) is_indices.push_back(i);
+        auto& is_indices = idx_list_scratch;
+        is_indices.clear();
+        if (use_is_blk) {
+            const int is_start = get_is_start_band(target_kbps, total_bands);
+            const int segmented_threshold = get_is_segmented_threshold(target_kbps, total_bands);
+            for (int i = is_start; i < expected_band_count; ++i) {
+                if (!mode_ms[i]) {
+                    is_indices.push_back(i);
+                    is_use_segmented[i] = (i < segmented_threshold) ? 1 : 0;
+                }
+            }
+            if (!is_indices.empty()) is_used = true;
+        }
 
-                if (!is_indices.empty()) {
-                    is_used = true;
-                    int segmented_threshold = get_is_segmented_threshold(target_kbps, total_bands);
+        bool has_sbr_blk = false;
+        if (decoder_enable_sbr && sbr_end > 0) {
+            for (int i = 0; i < sbr_end; ++i)
+                if (!active0[i]) { has_sbr_blk = true; break; }
+        }
 
-                    size_t total_inv_bits = 0;
-                    for (int idx : is_indices)
-                        total_inv_bits += (idx < segmented_threshold) ? 4u : 1u;
-
-                    uint8_t dec_inv_buf[128];
-                    std::vector<uint8_t> dec_inv_h;
-                    uint8_t* dec_inv = dec_inv_buf;
-                    if (total_inv_bits > 128) {
-                        dec_inv_h.resize(total_inv_bits);
-                        dec_inv = dec_inv_h.data();
-                    }
-
-                    if (payload_reader.read_bits(1) != 0) {
-                        size_t pos = 0;
-                        for (int idx : is_indices) {
-                            const int sc = (idx < segmented_threshold) ? 4 : 1;
-                            const bool hp = can_cell_pred && idx < (int)pred_state.prev_is_valid.size() &&
-                                            pred_state.prev_is_valid[idx];
-                            for (int s = 0; s < sc; ++s)
-                                dec_inv[pos++] = hp ? pred_state.prev_is_inv[idx][s] : 0;
-                        }
+        std::array<int8_t, 4> dec_is_coeff[64];
+        sbr.used = false;
+        sbr.indices.clear();
+        if (is_used || has_sbr_blk) {
+            BacDec<BitReaderMSB> bac(payload_reader);
+            if (is_used) {
+                cabac_decode_is(bac, cabac, is_indices, is_use_segmented,
+                                dec_is_coeff, is_inv.data(), pan_start_blk,
+                                can_cell_pred, pred_state);
+                for (int idx : is_indices) {
+                    const int bits = get_r_bits(idx);
+                    if (is_use_segmented[idx]) {
+                        for (int s = 0; s < 4; ++s)
+                            is_r[idx][s] = dequantize_r_centered(dec_is_coeff[idx][s], bits);
                     } else {
-                        const int inv_mode = static_cast<int>(payload_reader.read_bits(2));
-                        if (inv_mode == 3) {
-                            for (size_t k = 0; k < total_inv_bits; ++k)
-                                dec_inv[k] = static_cast<uint8_t>(payload_reader.read_bits(1));
-                        } else {
-                            size_t pos = 0;
-                            while (pos < total_inv_bits) {
-                                const int nibble = huffman_decode_is_inv(payload_reader);
-                                for (int s = 0; s < 4 && pos < total_inv_bits; ++s, ++pos)
-                                    dec_inv[pos] = static_cast<uint8_t>((nibble >> (3 - s)) & 1);
-                            }
-                            if (inv_mode == 2) {
-                                for (size_t k = 0; k < total_inv_bits; ++k)
-                                    dec_inv[k] ^= 1;
-                            } else if (inv_mode == 0) {
-                                size_t k = 0;
-                                for (int idx : is_indices) {
-                                    const int sc = (idx < segmented_threshold) ? 4 : 1;
-                                    const bool hp = can_cell_pred && idx < (int)pred_state.prev_is_valid.size() &&
-                                                    pred_state.prev_is_valid[idx];
-                                    for (int s = 0; s < sc; ++s, ++k) {
-                                        if (hp) dec_inv[k] ^= pred_state.prev_is_inv[idx][s];
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    {
-                        size_t pos = 0;
-                        for (int idx : is_indices) {
-                            if (idx < segmented_threshold) {
-                                for (int s = 0; s < 4; ++s)
-                                    is_inv[idx][s] = (dec_inv[pos++] != 0);
-                            } else {
-                                is_inv[idx][0] = (dec_inv[pos++] != 0);
-                            }
-                        }
-                    }
-
-                    const bool use_pred = payload_reader.read_bits(1) != 0;
-                    const size_t coeff_count = total_inv_bits;
-                    is_coeff_scratch.clear();
-                    is_coeff_scratch.reserve(coeff_count);
-                    if (!use_pred) {
-                        const int table_idx = static_cast<int>(payload_reader.read_bits(3));
-                        if (table_idx >= IS_TBL_SLOTS)
-                            throw std::runtime_error("Invalid IS table index");
-                        for (size_t i = 0; i < coeff_count; ++i)
-                            is_coeff_scratch.push_back(
-                                decode_is_coeff_with_table(payload_reader, table_idx));
-                    } else {
-                        const int pred_mode = static_cast<int>(payload_reader.read_bits(2));
-                        auto read_isr_k = [&]() -> int {
-                            int k = 0;
-                            while (k < 4 && payload_reader.read_bits(1) != 0) ++k;
-                            return k;
-                        };
-                        int coding = 0;
-                        if (payload_reader.read_bits(1) == 0) {
-                            coding = 1;
-                        } else {
-                            coding = (payload_reader.read_bits(1) != 0) ? 3 : 2;
-                        }
-
-                        uint32_t res_buf[128];
-                        std::vector<uint32_t> res_h;
-                        uint32_t* res_arr = res_buf;
-                        if (coeff_count > 128) {
-                            res_h.resize(coeff_count);
-                            res_arr = res_h.data();
-                        }
-
-                        if (coding == 3) {
-                            std::memset(res_arr, 0, coeff_count * sizeof(uint32_t));
-                        } else if (coding == 1) {
-                            uint8_t zmask_buf[128];
-                            std::vector<uint8_t> zmask_h;
-                            uint8_t* zmask = zmask_buf;
-                            if (coeff_count > 128) {
-                                zmask_h.resize(coeff_count);
-                                zmask = zmask_h.data();
-                            }
-                            size_t pos = 0;
-                            while (pos < coeff_count) {
-                                const int nibble = huffman_decode_is_inv(payload_reader);
-                                for (int s = 0; s < 4 && pos < coeff_count; ++s, ++pos)
-                                    zmask[pos] = static_cast<uint8_t>((nibble >> (3 - s)) & 1);
-                            }
-                            const int rk = read_isr_k();
-                            for (size_t i = 0; i < coeff_count; ++i) {
-                                if (zmask[i]) {
-                                    const uint32_t nz = payload_reader.read_rice_sym(rk);
-                                    if (nz > 27u)
-                                        throw std::runtime_error("Invalid IS sparse Rice residual");
-                                    res_arr[i] = nz + 1u;
-                                } else {
-                                    res_arr[i] = 0u;
-                                }
-                            }
-                        } else {
-                            const int rk = read_isr_k();
-                            for (size_t i = 0; i < coeff_count; ++i) {
-                                const uint32_t u = payload_reader.read_rice_sym(rk);
-                                if (u > 28u)
-                                    throw std::runtime_error("Invalid IS Rice coefficient residual");
-                                res_arr[i] = u;
-                            }
-                        }
-
-                        int previous = 0;
-                        std::array<int, 4> previous_lane{};
-                        size_t rpos = 0;
-                        for (int idx : is_indices) {
-                            const bool segmented = idx < segmented_threshold;
-                            const int segment_count = segmented ? 4 : 1;
-                            const bool have_prev = can_cell_pred &&
-                                idx < (int)pred_state.prev_is_valid.size() &&
-                                pred_state.prev_is_valid[idx];
-                            for (int segment = 0; segment < segment_count; ++segment) {
-                                const uint32_t residual = res_arr[rpos++];
-                                int predictor = 0;
-                                if (pred_mode == 1) {
-                                    predictor = previous;
-                                } else if (pred_mode == 2) {
-                                    predictor = segmented && segment > 0
-                                        ? is_coeff_scratch.back()
-                                        : previous_lane[segment];
-                                } else if (pred_mode == 3) {
-                                    predictor = have_prev
-                                        ? pred_state.prev_is_coeff[idx][segment]
-                                        : previous;
-                                }
-                                const int sym = predictor + zigzag_decode(residual);
-                                if (sym < IS_TBL_LO || sym > IS_TBL_HI)
-                                    throw std::runtime_error("Invalid IS Rice coefficient");
-                                is_coeff_scratch.push_back(sym);
-                                previous = sym;
-                                previous_lane[segment] = sym;
-                            }
-                        }
-                    }
-                    size_t coeff_idx = 0;
-                    for (int idx : is_indices) {
-                        int bits = get_r_bits(idx);
-                        if (idx < segmented_threshold) {
-                            is_use_segmented[idx] = 1;
-                            for (int s = 0; s < 4; ++s) {
-                                is_r[idx][s] = dequantize_r_centered(
-                                    is_coeff_scratch[coeff_idx++], bits);
-                            }
-                        } else {
-                            is_use_segmented[idx] = 0;
-                            is_r[idx].fill(dequantize_r_centered(
-                                is_coeff_scratch[coeff_idx++], bits));
-                        }
+                        is_r[idx].fill(dequantize_r_centered(dec_is_coeff[idx][0], bits));
                     }
                 }
             }
-        }
-
-        sbr.indices.clear();
-        if (decoder_enable_sbr) {
-            sbr_decode_v23(sbr, payload_reader, active0, sbr_end, expected_band_count,
-                           can_cell_pred, pred_state);
+            if (has_sbr_blk) {
+                sbr_decode_cabac(sbr, bac, cabac, active0, sbr_end, expected_band_count,
+                                 can_cell_pred, pred_state);
+            }
         }
 
         for (int i = 0; i < expected_band_count; ++i) {
@@ -1265,41 +980,25 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
             if (stereo && active1[i]) pred_state.prev_active1[i] = 1;
             if (mode_ms[i]) pred_state.prev_mode_ms[i] = 1;
         }
-        if (k_scale0_coded) {
-            pred_state.prev_scale_k0 = static_cast<uint8_t>(k_scale0);
-            pred_state.prev_scale_k0_valid = true;
-        }
-        if (k_scale1_coded) {
-            pred_state.prev_scale_k1 = static_cast<uint8_t>(k_scale1);
-            pred_state.prev_scale_k1_valid = true;
-        }
-        pred_state.prev_scale_k_valid = pred_state.prev_scale_k0_valid;
         for (int idx : sbr.indices) {
             if (idx >= 0 && idx < expected_band_count) {
                 pred_state.set_sbr(idx, sbr.rms_idx[idx], sbr.noise_flag[idx] != 0,
                                    sbr.shape_mask[idx], bi);
             }
         }
-        const int is_state_start = get_is_start_band(target_kbps, total_bands);
-        const int is_state_seg_thr = get_is_segmented_threshold(target_kbps, total_bands);
-        for (int idx = 0; idx < expected_band_count; ++idx) {
-            if (!is_used || idx < is_state_start || mode_ms[idx])
-                continue;
-            const int bits = get_r_bits(idx);
-            std::array<int8_t, 4> coeff{};
-            std::array<uint8_t, 4> inv{};
-            if (idx < is_state_seg_thr) {
-                for (int segment = 0; segment < 4; ++segment) {
-                    coeff[segment] = static_cast<int8_t>(
-                        quantize_r_centered(is_r[idx][segment], bits));
-                    inv[segment] = is_inv[idx][segment] ? 1 : 0;
+        if (is_used) {
+            cabac_update_is_ema(pred_state, is_indices, is_use_segmented,
+                                dec_is_coeff, is_inv.data(), pan_start_blk, can_cell_pred);
+            for (int idx : is_indices) {
+                std::array<uint8_t, 4> inv{};
+                if (is_use_segmented[idx]) {
+                    for (int segment = 0; segment < 4; ++segment)
+                        inv[segment] = (idx < pan_start_blk && is_inv[idx][segment]) ? 1 : 0;
+                } else {
+                    inv.fill((idx < pan_start_blk && is_inv[idx][0]) ? 1 : 0);
                 }
-            } else {
-                coeff.fill(static_cast<int8_t>(
-                    quantize_r_centered(is_r[idx][0], bits)));
-                inv.fill(is_inv[idx][0] ? 1 : 0);
+                pred_state.set_is(idx, dec_is_coeff[idx], inv, bi);
             }
-            pred_state.set_is(idx, coeff, inv, bi);
         }
         pred_state.ready = true;
         pred_state.last_bi = bi;

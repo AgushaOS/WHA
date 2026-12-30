@@ -98,15 +98,21 @@ public:
          if (!r2c_ || !c2r_) throw std::runtime_error("PowCodec: FFTW plan failed");
          
          win_.resize(NFFT);
+         win_scaled_.resize(NFFT);
          win_sq_.resize(NFFT);
          win_norm_.resize(HOP);
+         inv_win_norm_.resize(HOP);
+         constexpr float inv_nfft = 1.0f / static_cast<float>(NFFT);
          for (int i = 0; i < NFFT; ++i) {
              float s = std::sin((float)M_PI * (float)i / (float)NFFT);
              win_[i] = std::sqrt(std::sin((float)(M_PI / 2.0) * s * s));
+             win_scaled_[i] = win_[i] * inv_nfft;
              win_sq_[i] = win_[i] * win_[i];
          }
-         for (int i = 0; i < HOP; ++i)
+         for (int i = 0; i < HOP; ++i) {
              win_norm_[i] = win_sq_[i] + win_sq_[i + HOP];
+             inv_win_norm_[i] = (win_norm_[i] > 1e-12f) ? (1.0f / win_norm_[i]) : 0.0f;
+         }
          for (auto& ch : channels_) {
              ch.queue.reserve(20480);
              ch.acc.reserve(20480);
@@ -126,38 +132,57 @@ public:
     void process(const float* in, size_t frames, std::vector<float>& out) {
         if (frames == 0) return;
         out.reserve(out.size() + frames * num_channels_);
-        for (int c = 0; c < num_channels_; ++c) {
-            size_t old_size = channels_[c].queue.size();
-            channels_[c].queue.resize(old_size + frames);
-            for (size_t f = 0; f < frames; ++f)
-                channels_[c].queue[old_size + f] = in[f * num_channels_ + c];
-            channels_[c].total_in += frames;
+        if (num_channels_ == 2) {
+            size_t old0 = channels_[0].queue.size();
+            size_t old1 = channels_[1].queue.size();
+            channels_[0].queue.resize(old0 + frames);
+            channels_[1].queue.resize(old1 + frames);
+            float* q0 = channels_[0].queue.data() + old0;
+            float* q1 = channels_[1].queue.data() + old1;
+            size_t f = 0;
+#ifdef WHA_DEC_AVX2
+            for (; f + 8 <= frames; f += 8) {
+                const __m256 a = _mm256_loadu_ps(in + 2 * f);
+                const __m256 b = _mm256_loadu_ps(in + 2 * f + 8);
+                const __m256 c0 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(a, b, 0x88)), 0xD8));
+                const __m256 c1 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(a, b, 0xDD)), 0xD8));
+                _mm256_storeu_ps(q0 + f, c0);
+                _mm256_storeu_ps(q1 + f, c1);
+            }
+#endif
+            for (; f < frames; ++f) {
+                q0[f] = in[2 * f];
+                q1[f] = in[2 * f + 1];
+            }
+            channels_[0].total_in += frames;
+            channels_[1].total_in += frames;
+        } else if (num_channels_ == 1) {
+            size_t old0 = channels_[0].queue.size();
+            channels_[0].queue.resize(old0 + frames);
+            std::memcpy(channels_[0].queue.data() + old0, in, frames * sizeof(float));
+            channels_[0].total_in += frames;
+        } else {
+            for (int c = 0; c < num_channels_; ++c) {
+                size_t old_size = channels_[c].queue.size();
+                channels_[c].queue.resize(old_size + frames);
+                for (size_t f = 0; f < frames; ++f)
+                    channels_[c].queue[old_size + f] = in[f * num_channels_ + c];
+                channels_[c].total_in += frames;
+            }
         }
         for (int c = 0; c < num_channels_; ++c) {
             ch_out_[c].clear();
             processChannel(channels_[c], ch_out_[c], false);
         }
-        const size_t n_out = ch_out_.empty() ? 0 : ch_out_[0].size();
-        size_t out_old_size = out.size();
-        out.resize(out_old_size + n_out * num_channels_);
-        for (size_t f = 0; f < n_out; ++f) {
-            for (int c = 0; c < num_channels_; ++c)
-                out[out_old_size + f * num_channels_ + c] = ch_out_[c][f];
-        }
+        interleaveOutput(out);
     }
- 
+
     void flush(std::vector<float>& out) {
         for (int c = 0; c < num_channels_; ++c) {
             ch_out_[c].clear();
             processChannel(channels_[c], ch_out_[c], true);
         }
-        const size_t n_out = ch_out_.empty() ? 0 : ch_out_[0].size();
-        size_t out_old_size = out.size();
-        out.resize(out_old_size + n_out * num_channels_);
-        for (size_t f = 0; f < n_out; ++f) {
-            for (int c = 0; c < num_channels_; ++c)
-                out[out_old_size + f * num_channels_ + c] = ch_out_[c][f];
-        }
+        interleaveOutput(out);
     }
  
     void reset() {
@@ -193,12 +218,47 @@ private:
     fftwf_complex* in_c2r_ = nullptr;
     float* out_ = nullptr;
     std::vector<float> win_;
+    std::vector<float> win_scaled_;
     std::vector<float> win_sq_;
     std::vector<float> win_norm_;
+    std::vector<float> inv_win_norm_;
+
+    void interleaveOutput(std::vector<float>& out) {
+        const size_t n_out = ch_out_.empty() ? 0 : ch_out_[0].size();
+        if (n_out == 0) return;
+        size_t out_old_size = out.size();
+        out.resize(out_old_size + n_out * num_channels_);
+        float* dst = out.data() + out_old_size;
+        if (num_channels_ == 2) {
+            const float* s0 = ch_out_[0].data();
+            const float* s1 = ch_out_[1].data();
+            size_t f = 0;
+#ifdef WHA_DEC_AVX2
+            for (; f + 8 <= n_out; f += 8) {
+                const __m256 a = _mm256_loadu_ps(s0 + f);
+                const __m256 b = _mm256_loadu_ps(s1 + f);
+                const __m256 lo = _mm256_unpacklo_ps(a, b);
+                const __m256 hi = _mm256_unpackhi_ps(a, b);
+                _mm256_storeu_ps(dst + 2 * f,     _mm256_permute2f128_ps(lo, hi, 0x20));
+                _mm256_storeu_ps(dst + 2 * f + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+            }
+#endif
+            for (; f < n_out; ++f) {
+                dst[2 * f]     = s0[f];
+                dst[2 * f + 1] = s1[f];
+            }
+        } else if (num_channels_ == 1) {
+            std::memcpy(dst, ch_out_[0].data(), n_out * sizeof(float));
+        } else {
+            for (size_t f = 0; f < n_out; ++f)
+                for (int c = 0; c < num_channels_; ++c)
+                    dst[f * num_channels_ + c] = ch_out_[c][f];
+        }
+    }
  
  
     void processFrame(const float* __restrict frame_in, float* __restrict acc_ptr) {
-        constexpr float EPS = 1e-20f;
+        constexpr float EPS = 1e-15f;
         constexpr float EPS_SQ = EPS * EPS;
 
         const float SHAPE_EXPONENT =
@@ -206,8 +266,13 @@ private:
 
         constexpr int NUM_SUBBANDS = 32;
 
+#ifdef WHA_DEC_AVX2
+        for (int i = 0; i < NFFT; i += 8)
+            _mm256_store_ps(in_ + i, _mm256_mul_ps(_mm256_loadu_ps(frame_in + i), _mm256_loadu_ps(win_.data() + i)));
+#else
         for (int i = 0; i < NFFT; ++i)
             in_[i] = frame_in[i] * win_[i];
+#endif
 
         fftwf_execute(r2c_);
 
@@ -332,35 +397,85 @@ private:
             const bool steep = kbps_per_channel_ < 24.0f;
 
             alignas(32) float mag[LOW_BINS];
-            for (int i = 0; i < LOW_BINS; ++i)
-                mag[i] = gain[i] * std::sqrt(mag_sq[i]);
+            int mi = 0;
+#ifdef WHA_DEC_AVX2
+            for (; mi + 8 <= LOW_BINS; mi += 8) {
+                const __m256 sm = _mm256_sqrt_ps(_mm256_load_ps(mag_sq + mi));
+                _mm256_store_ps(mag + mi, _mm256_mul_ps(_mm256_load_ps(gain + mi), sm));
+            }
+#endif
+            for (; mi < LOW_BINS; ++mi)
+                mag[mi] = gain[mi] * std::sqrt(mag_sq[mi]);
 
             int offset = 0;
             for (int band = 0; band < LOW_BANDS; ++band) {
                 const int size = base_size + (band < remainder ? 1 : 0);
                 float sum = 0.0f, sum_sq = 0.0f, max_val = 0.0f;
-                for (int j = 0; j < size; ++j) {
+                int j = 0;
+#ifdef WHA_DEC_AVX2
+                __m256 vsum = _mm256_setzero_ps();
+                __m256 vsq  = _mm256_setzero_ps();
+                __m256 vmax_b = _mm256_setzero_ps();
+                for (; j + 8 <= size; j += 8) {
+                    const __m256 x = _mm256_loadu_ps(mag + offset + j);
+                    vsum = _mm256_add_ps(vsum, x);
+                    vsq  = _mm256_fmadd_ps(x, x, vsq);
+                    vmax_b = _mm256_max_ps(vmax_b, x);
+                }
+                {
+                    __m128 s = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+                    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                    sum = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps(s, s, 1)));
+                    __m128 q = _mm_add_ps(_mm256_castps256_ps128(vsq), _mm256_extractf128_ps(vsq, 1));
+                    q = _mm_add_ps(q, _mm_movehl_ps(q, q));
+                    sum_sq = _mm_cvtss_f32(_mm_add_ss(q, _mm_shuffle_ps(q, q, 1)));
+                    __m128 m = _mm_max_ps(_mm256_castps256_ps128(vmax_b), _mm256_extractf128_ps(vmax_b, 1));
+                    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+                    max_val = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps(m, m, 1)));
+                }
+#endif
+                for (; j < size; ++j) {
                     const float x = mag[offset + j];
                     sum += x;
                     sum_sq += x * x;
-                    max_val = std::max(max_val, x);
+                    if (x > max_val) max_val = x;
                 }
-                const float level = sum / static_cast<float>(size);
+                const float inv_size = 1.0f / static_cast<float>(size);
+                const float level = sum * inv_size;
 
                 if (level > EPS) {
-                    const float variance = std::max(
-                        0.0f, sum_sq / static_cast<float>(size) - level * level);
-                    const float cv = std::sqrt(variance) / (level + EPS);
-                    const float peak_ratio = max_val / (level + EPS);
+                    const float variance = std::max(0.0f, sum_sq * inv_size - level * level);
+                    const float inv_lvl_eps = 1.0f / (level + EPS);
+                    const float cv = std::sqrt(variance) * inv_lvl_eps;
+                    const float peak_ratio = max_val * inv_lvl_eps;
 
                     if (cv > CV_THRESHOLD || peak_ratio > PEAK_THRESHOLD) {
-                        for (int i = offset; i < offset + size; ++i) {
+                        const float inv_level = 1.0f / level;
+                        int i = offset;
+                        const int end = offset + size;
+#ifdef WHA_DEC_AVX2
+                        const __m256 vinv_l = _mm256_set1_ps(inv_level);
+                        const __m256 vone   = _mm256_set1_ps(1.0f);
+                        if (steep) {
+                            for (; i + 8 <= end; i += 8) {
+                                const __m256 r = _mm256_min_ps(_mm256_mul_ps(_mm256_loadu_ps(mag + i), vinv_l), vone);
+                                const __m256 fac = _mm256_mul_ps(r, _mm256_sqrt_ps(r));
+                                _mm256_storeu_ps(gain + i, _mm256_mul_ps(_mm256_loadu_ps(gain + i), fac));
+                            }
+                        } else {
+                            for (; i + 8 <= end; i += 8) {
+                                const __m256 r = _mm256_min_ps(_mm256_mul_ps(_mm256_loadu_ps(mag + i), vinv_l), vone);
+                                const __m256 fac = _mm256_sqrt_ps(r);
+                                _mm256_storeu_ps(gain + i, _mm256_mul_ps(_mm256_loadu_ps(gain + i), fac));
+                            }
+                        }
+#endif
+                        for (; i < end; ++i) {
                             const float x = mag[i];
                             if (x < level && mag_sq[i] > EPS_SQ) {
-                                const float r = x / level;
-                                float shaped = r * std::sqrt(r);
-                                if (steep) shaped *= r;
-                                gain[i] = level * shaped / std::sqrt(mag_sq[i]);
+                                const float r = x * inv_level;
+                                const float sr = std::sqrt(r);
+                                gain[i] *= steep ? (r * sr) : sr;
                             }
                         }
                     }
@@ -369,26 +484,39 @@ private:
             }
         }
 
-        for (int i = 0; i < NBINS; ++i) {
-            in_c2r_[i][0] = out_c_[i][0] * gain[i];
-            in_c2r_[i][1] = out_c_[i][1] * gain[i];
+        int ci = 0;
+#ifdef WHA_DEC_AVX2
+        {
+            const float* src_c = reinterpret_cast<const float*>(out_c_);
+            float* dst_c = reinterpret_cast<float*>(in_c2r_);
+            for (; ci < VBINS; ci += 8) {
+                const __m256 g = _mm256_load_ps(gain + ci);
+                const __m256 lo = _mm256_unpacklo_ps(g, g);
+                const __m256 hi = _mm256_unpackhi_ps(g, g);
+                const __m256 ga = _mm256_permute2f128_ps(lo, hi, 0x20);
+                const __m256 gb = _mm256_permute2f128_ps(lo, hi, 0x31);
+                _mm256_storeu_ps(dst_c + 2 * ci,     _mm256_mul_ps(_mm256_loadu_ps(src_c + 2 * ci),     ga));
+                _mm256_storeu_ps(dst_c + 2 * ci + 8, _mm256_mul_ps(_mm256_loadu_ps(src_c + 2 * ci + 8), gb));
+            }
+        }
+#endif
+        for (; ci < NBINS; ++ci) {
+            in_c2r_[ci][0] = out_c_[ci][0] * gain[ci];
+            in_c2r_[ci][1] = out_c_[ci][1] * gain[ci];
         }
 
         fftwf_execute(c2r_);
 
-        constexpr float norm = 1.0f / static_cast<float>(NFFT);
 #ifdef WHA_DEC_AVX2
-        const __m256 vnorm = _mm256_set1_ps(norm);
         for (int i = 0; i < NFFT; i += 8) {
             const __m256 o = _mm256_load_ps(out_ + i);
-            const __m256 w = _mm256_loadu_ps(win_.data() + i);
+            const __m256 w = _mm256_loadu_ps(win_scaled_.data() + i);
             const __m256 a = _mm256_loadu_ps(acc_ptr + i);
-            const __m256 prod = _mm256_mul_ps(_mm256_mul_ps(o, vnorm), w);
-            _mm256_storeu_ps(acc_ptr + i, _mm256_add_ps(a, prod));
+            _mm256_storeu_ps(acc_ptr + i, _mm256_fmadd_ps(o, w, a));
         }
 #else
         for (int i = 0; i < NFFT; ++i)
-            acc_ptr[i] += out_[i] * norm * win_[i];
+            acc_ptr[i] += out_[i] * win_scaled_[i];
 #endif
     }
  
@@ -462,14 +590,30 @@ private:
         const size_t out_start = out.size();
         out.resize(out_start + emit_count);
         float* out_ptr = emit_count ? out.data() + out_start : nullptr;
-        for (int64_t p = emit_start; p < emit_end; ++p) {
+        const int64_t acc_len = static_cast<int64_t>(cs.acc.size());
+        for (int64_t p = emit_start; p < emit_end; ) {
             const int64_t idx = p - cs.acc_start;
-            float v = 0.0f;
-            const float norm = win_norm_[(size_t)p & (HOP - 1)];
-            if (idx >= 0 && idx < (int64_t)cs.acc.size() && norm > 1e-12f) {
-                v = cs.acc[(size_t)idx] / norm;
+            const size_t phase = static_cast<size_t>(p) & (HOP - 1);
+            int64_t chunk = std::min<int64_t>(emit_end - p, static_cast<int64_t>(HOP - phase));
+            if (idx >= 0 && idx + chunk <= acc_len) {
+                const float* src = cs.acc.data() + idx;
+                const float* invw = inv_win_norm_.data() + phase;
+                float* dst = out_ptr + (p - emit_start);
+                int64_t i = 0;
+#ifdef WHA_DEC_AVX2
+                for (; i + 8 <= chunk; i += 8)
+                    _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(src + i), _mm256_loadu_ps(invw + i)));
+#endif
+                for (; i < chunk; ++i)
+                    dst[i] = src[i] * invw[i];
+                p += chunk;
+            } else {
+                float v = 0.0f;
+                if (idx >= 0 && idx < acc_len)
+                    v = cs.acc[static_cast<size_t>(idx)] * inv_win_norm_[phase];
+                out_ptr[static_cast<size_t>(p - emit_start)] = v;
+                ++p;
             }
-            out_ptr[(size_t)(p - emit_start)] = v;
         }
         cs.emitted = emit_end;
  
