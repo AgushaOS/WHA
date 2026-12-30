@@ -35,7 +35,7 @@ inline void ms_to_lr_inplace(std::vector<float>& mid, std::vector<float>& side)
 
 inline int get_is_base_original(float target_kbps) {
     if (target_kbps < 64.0f)        return 1;
-    else if (target_kbps < 96.0f)   return 1;
+    else if (target_kbps < 96.0f)   return 2;
     else if (target_kbps < 128.0f)  return 2;
     else if (target_kbps < 160.0f)  return 4;
     else if (target_kbps < 190.0f)  return 8;
@@ -91,37 +91,88 @@ inline bool should_use_adaptive_panorama(const std::array<float, 4>& r_segments)
     return (changes >= 2);
 }
 
-inline void compute_is_parameters_ex(const std::vector<float>& left,
-                                     const std::vector<float>& right,
-                                     std::vector<float>& Y,
-                                     std::array<float, 4>& r_out,
-                                     std::array<bool, 4>& inv_flags,
-                                     bool& use_segmented,
-                                     int band_idx,
-                                     int total_bands,
-                                     int seg_threshold)
+struct ISBandStatistics {
+    double energy_left = 0.0;
+    double energy_right = 0.0;
+    double cross = 0.0;
+    std::array<double, 4> segment_energy_left{};
+    std::array<double, 4> segment_energy_right{};
+    std::array<double, 4> segment_cross{};
+};
+
+inline ISBandStatistics collect_is_band_statistics(
+    const std::vector<float>& left,
+    const std::vector<float>& right,
+    size_t n,
+    bool use_segmented,
+    bool collect_total = true)
 {
+    ISBandStatistics stats;
+    if (!use_segmented) {
+        for (size_t i = 0; i < n; ++i) {
+            const double l = left[i];
+            const double r = right[i];
+            const double l2 = l * l;
+            const double r2 = r * r;
+            const double lr = l * r;
+            if (collect_total) {
+                stats.energy_left += l2;
+                stats.energy_right += r2;
+                stats.cross += lr;
+            }
+            stats.segment_energy_left[0] += l2;
+            stats.segment_energy_right[0] += r2;
+            stats.segment_cross[0] += lr;
+        }
+        return stats;
+    }
+
+    for (int segment = 0; segment < 4; ++segment) {
+        const size_t start = (static_cast<size_t>(segment) * n) / 4;
+        const size_t end = (static_cast<size_t>(segment + 1) * n) / 4;
+        for (size_t i = start; i < end; ++i) {
+            const double l = left[i];
+            const double r = right[i];
+            const double l2 = l * l;
+            const double r2 = r * r;
+            const double lr = l * r;
+            if (collect_total) {
+                stats.energy_left += l2;
+                stats.energy_right += r2;
+                stats.cross += lr;
+            }
+            stats.segment_energy_left[segment] += l2;
+            stats.segment_energy_right[segment] += r2;
+            stats.segment_cross[segment] += lr;
+        }
+    }
+    return stats;
+}
+
+inline void compute_is_parameters_from_statistics(
+    const std::vector<float>& left,
+    const std::vector<float>& right,
+    std::vector<float>& Y,
+    std::array<float, 4>& r_out,
+    std::array<bool, 4>& inv_flags,
+    bool use_segmented,
+    const ISBandStatistics& stats)
+{
+    constexpr double eps = 1e-12;
     const size_t n = std::min(left.size(), right.size());
-    const double eps = 1e-12;
-    (void)total_bands;
-    use_segmented = (band_idx < seg_threshold);
-    Y.assign(n, 0.0f);
+    Y.resize(n);
     r_out.fill(0.5f);
     inv_flags.fill(false);
 
     const auto process_segment = [&](size_t start, size_t end, int segment) {
-        double eL = 0.0, eR = 0.0, cross = 0.0;
-        for (size_t i = start; i < end; ++i) {
-            const double l = left[i];
-            const double r = right[i];
-            eL += l * l;
-            eR += r * r;
-            cross += l * r;
-        }
-
+        const double eL = stats.segment_energy_left[segment];
+        const double eR = stats.segment_energy_right[segment];
+        const double cross = stats.segment_cross[segment];
         const double total = eL + eR;
-        if (total < eps)
+        if (total < eps) {
+            std::fill(Y.begin() + start, Y.begin() + end, 0.0f);
             return;
+        }
 
         r_out[segment] = static_cast<float>(eR / total);
         if (eL >= eps && eR >= eps) {
@@ -132,12 +183,10 @@ inline void compute_is_parameters_ex(const std::vector<float>& left,
         const double left_gain = std::sqrt(eL / total);
         const double right_gain = std::sqrt(eR / total) *
                                   (inv_flags[segment] ? -1.0 : 1.0);
-        double mixed_energy = 0.0;
-        for (size_t i = start; i < end; ++i) {
-            const double mixed = left_gain * left[i] + right_gain * right[i];
-            Y[i] = static_cast<float>(mixed);
-            mixed_energy += mixed * mixed;
-        }
+        const double mixed_energy =
+            left_gain * left_gain * eL +
+            right_gain * right_gain * eR +
+            2.0 * left_gain * right_gain * cross;
 
         if (mixed_energy < eps) {
             const bool use_left = eL >= eR;
@@ -147,8 +196,12 @@ inline void compute_is_parameters_ex(const std::vector<float>& left,
                 Y[i] = static_cast<float>((use_left ? left[i] : right[i]) * gain);
         } else {
             const double gain = std::sqrt(total / mixed_energy);
+            const double normalized_left_gain = left_gain * gain;
+            const double normalized_right_gain = right_gain * gain;
             for (size_t i = start; i < end; ++i)
-                Y[i] = static_cast<float>(Y[i] * gain);
+                Y[i] = static_cast<float>(
+                    normalized_left_gain * left[i] +
+                    normalized_right_gain * right[i]);
         }
     };
 
@@ -163,6 +216,25 @@ inline void compute_is_parameters_ex(const std::vector<float>& left,
             inv_flags[s] = inv_flags[0];
         }
     }
+}
+
+inline void compute_is_parameters_ex(const std::vector<float>& left,
+                                     const std::vector<float>& right,
+                                     std::vector<float>& Y,
+                                     std::array<float, 4>& r_out,
+                                     std::array<bool, 4>& inv_flags,
+                                     bool& use_segmented,
+                                     int band_idx,
+                                     int total_bands,
+                                     int seg_threshold)
+{
+    (void)total_bands;
+    use_segmented = (band_idx < seg_threshold);
+    const size_t n = std::min(left.size(), right.size());
+    const ISBandStatistics stats =
+        collect_is_band_statistics(left, right, n, use_segmented, false);
+    compute_is_parameters_from_statistics(
+        left, right, Y, r_out, inv_flags, use_segmented, stats);
 }
 
 inline void apply_is(const std::vector<float>& Y,
@@ -231,7 +303,6 @@ inline void apply_is_inplace(std::vector<float>& Y_and_left,
         float gl = std::sqrt(1.0f - r);
         float gr = std::sqrt(r);
         bool local_inv = inv_flags[0];
-        // local_inv = 0;
         float gr_signed = local_inv ? -gr : gr;
         for (size_t i = 0; i < n; ++i) {
             float y = Y_and_left[i];
@@ -291,13 +362,146 @@ inline bool use_mid_side(float El, float Er, float Em, float Es,
     return prod_ms < prod_lr * 0.95f;
 }
 
+
 inline bool should_use_is_band(const std::vector<float>& left,
                                const std::vector<float>& right,
                                bool enable_ms,
                                float target_kbps,
                                float strong_ratio_threshold,
                                float equal_ratio_threshold,
-                               float equal_ratio_threshold_low_bitrate)
+                               float equal_ratio_threshold_low_bitrate,
+                               float idx,
+                               float band_count)
+{
+    const size_t n = std::min(left.size(), right.size());
+    if (n == 0) return false;
+
+    const double eps = 1e-12;
+    double eL = 0.0, eR = 0.0, cross = 0.0;
+
+    for (size_t i = 0; i < n; ++i) {
+        const double L = (double)left[i];
+        const double R = (double)right[i];
+
+        eL += L * L;
+        eR += R * R;
+        cross += L * R;
+    }
+
+    if (eL + eR < eps) return false;
+
+    const double correlation =
+        cross / (std::sqrt(eL * eR) + eps);
+
+    const double abs_correlation = std::abs(correlation);
+
+    const double meanL = eL / (double)n;
+    const double meanR = eR / (double)n;
+
+    const double minE = std::min(meanL, meanR);
+    const double maxE = std::max(meanL, meanR);
+
+    const double ratio = maxE / (minE + eps);
+
+    const double Em = (eL + eR + 2.0 * cross) * 0.25;
+    const double Es = (eL + eR - 2.0 * cross) * 0.25;
+
+
+    constexpr double IS_CORRELATION_THRESHOLD = 0.60;
+
+    if (abs_correlation >= IS_CORRELATION_THRESHOLD)
+        return true;
+
+    if (ratio > (double)strong_ratio_threshold)
+        return true;
+
+    const bool ms_benefit = use_mid_side(
+        (float)eL,
+        (float)eR,
+        (float)Em,
+        (float)Es,
+        enable_ms,
+        target_kbps
+    );
+
+    return !ms_benefit && maxE >= minE * 4.0;
+}
+
+inline bool analyze_is_band(const std::vector<float>& left,
+                            const std::vector<float>& right,
+                            bool force_is,
+                            bool enable_ms,
+                            float target_kbps,
+                            float strong_ratio_threshold,
+                            float equal_ratio_threshold,
+                            float equal_ratio_threshold_low_bitrate,
+                            int band_idx,
+                            int band_count,
+                            int total_bands,
+                            int seg_threshold,
+                            std::vector<float>& Y,
+                            std::array<float, 4>& r_out,
+                            std::array<bool, 4>& inv_flags,
+                            bool& use_segmented)
+{
+    (void)equal_ratio_threshold;
+    (void)equal_ratio_threshold_low_bitrate;
+    (void)band_count;
+    (void)total_bands;
+
+    use_segmented = (band_idx < seg_threshold);
+    const size_t n = std::min(left.size(), right.size());
+    const ISBandStatistics stats =
+        collect_is_band_statistics(left, right, n, use_segmented, !force_is);
+
+    bool use_is = force_is;
+    if (!force_is && n != 0) {
+        constexpr double eps = 1e-12;
+        const double eL = stats.energy_left;
+        const double eR = stats.energy_right;
+        const double cross = stats.cross;
+        if (eL + eR >= eps) {
+            const double correlation =
+                cross / (std::sqrt(eL * eR) + eps);
+            const double abs_correlation = std::abs(correlation);
+            const double meanL = eL / static_cast<double>(n);
+            const double meanR = eR / static_cast<double>(n);
+            const double minE = std::min(meanL, meanR);
+            const double maxE = std::max(meanL, meanR);
+            const double ratio = maxE / (minE + eps);
+
+            if (abs_correlation >= 0.60) {
+                use_is = true;
+            } else if (ratio > static_cast<double>(strong_ratio_threshold)) {
+                use_is = true;
+            } else {
+                const double Em = (eL + eR + 2.0 * cross) * 0.25;
+                const double Es = (eL + eR - 2.0 * cross) * 0.25;
+                const bool ms_benefit = use_mid_side(
+                    static_cast<float>(eL), static_cast<float>(eR),
+                    static_cast<float>(Em), static_cast<float>(Es),
+                    enable_ms, target_kbps);
+                use_is = !ms_benefit && maxE >= minE * 4.0;
+            }
+        }
+    }
+
+    if (use_is) {
+        compute_is_parameters_from_statistics(
+            left, right, Y, r_out, inv_flags, use_segmented, stats);
+    }
+    return use_is;
+}
+
+inline bool should_use_is_band1(const std::vector<float>& left,
+                               const std::vector<float>& right,
+                               bool enable_ms,
+                               float target_kbps,
+                               float strong_ratio_threshold,
+                               float equal_ratio_threshold,
+                               float equal_ratio_threshold_low_bitrate,
+                               float idx,
+                               float band_count)
 {
     const size_t n = std::min(left.size(), right.size());
     if (n == 0) return false;

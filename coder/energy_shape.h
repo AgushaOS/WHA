@@ -11,6 +11,28 @@ struct BandEnergy {
     float              total = 0.0f;
 };
 
+inline void compute_band_energy_into(
+    const std::vector<std::vector<float>>& ch0_bands,
+    const std::vector<std::vector<float>>& ch1_bands,
+    const std::vector<uint8_t>&            is_band,
+    bool stereo, int band_count,
+    std::vector<float>& out_e0,
+    std::vector<float>& out_e1)
+{
+    out_e0.resize(band_count);
+    out_e1.resize(band_count);
+
+    for (int i = 0; i < band_count; ++i) {
+        float e0 = 0.0f, e1 = 0.0f;
+        for (float v : ch0_bands[i]) e0 += v * v;
+        if (stereo && !is_band[i]) {
+            for (float v : ch1_bands[i]) e1 += v * v;
+        }
+        out_e0[i] = e0;
+        out_e1[i] = e1;
+    }
+}
+
 inline BandEnergy compute_band_energy(
     const std::vector<std::vector<float>>& ch0_bands,
     const std::vector<std::vector<float>>& ch1_bands,
@@ -18,21 +40,11 @@ inline BandEnergy compute_band_energy(
     bool stereo, int band_count)
 {
     BandEnergy result;
-    result.e0.assign(band_count, 0.0f);
-    result.e1.assign(band_count, 0.0f);
+    compute_band_energy_into(ch0_bands, ch1_bands, is_band, stereo, band_count, result.e0, result.e1);
     result.total = 0.0f;
-
     for (int i = 0; i < band_count; ++i) {
-        float e0 = 0.0f, e1 = 0.0f;
-        for (float v : ch0_bands[i]) e0 += v * v;
-        for (float v : ch1_bands[i]) e1 += v * v;
-        result.e0[i] = e0;
-        result.e1[i] = e1;
-        result.total += e0;
-        if (stereo && !is_band[i])
-            result.total += e1;
-        if (stereo && is_band[i])
-            result.e1[i] = 0.0f;
+        result.total += result.e0[i];
+        if (stereo && !is_band[i]) result.total += result.e1[i];
     }
     return result;
 }
@@ -112,15 +124,28 @@ inline void apply_highfreq_attenuation(std::vector<float>& e0, std::vector<float
                                        int num_channels, bool has_transient)
 {
     const float kbps_per_channel = target_kbps / float(num_channels);
-    
+
     if (kbps_per_channel >= 48.0f)
         return;
 
+    float start_gain = 0.25f;
+    float end_gain   = 0.05f;
+
+
     size_t start;
     if (kbps_per_channel < 48.0f) {
-        start = (!has_transient || kbps_per_channel < 32)
-            ? 3 * e0.size() / 8
-            : 4 * e0.size() / 8;
+        start = 3 * e0.size() / 8;
+        if (kbps_per_channel < 24.0f) {
+            start = 2 * e0.size() / 8;
+            start_gain = 0.5;
+        }
+
+        if (has_transient) {
+            if (!(10 < target_kbps / float(num_channels) && target_kbps / float(num_channels) < 28)) {
+                start_gain = 0.5;
+                end_gain = 0.25;
+            }
+        }
     } else {
         if (has_transient)
             return;
@@ -131,14 +156,11 @@ inline void apply_highfreq_attenuation(std::vector<float>& e0, std::vector<float
     if (start >= end)
         return;
 
-    const float start_gain = 0.25f;
-    const float end_gain   = 0.05f;
     const float denom      = float(end - start - 1);
 
     for (size_t i = start; i < end; ++i) {
         const float t = denom > 0.0f ? float(i - start) / denom : 1.0f;
         const float gain = start_gain + (end_gain - start_gain) * t;
-        // std::cout << std::fixed << std::setprecision(6) << e0[i] << '\n';
         e0[i] *= gain;
         e1[i] *= gain;
     }

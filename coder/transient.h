@@ -2,20 +2,19 @@
 #include <vector>
 #include <cmath>
 #include <algorithm>
+#include "simd_utils.h"
 
 inline bool detect_transient_block_stereo(
     const std::vector<float>& block,
     int num_channels)
 {
-    static bool is_transient = false;
-
     if (num_channels <= 0)
-        return is_transient;
+        return false;
 
     const int N = static_cast<int>(block.size() / num_channels);
 
     if (N < 64)
-        return is_transient;
+        return false;
 
     constexpr int MAX_N = 2048;
     constexpr int MAX_LEVELS = 6;
@@ -25,20 +24,16 @@ inline bool detect_transient_block_stereo(
     constexpr float INV_SQRT2 = 0.70710678118f;
     constexpr float EPSILON = 1e-12f;
 
-    constexpr float PEAK_THRESHOLD_ON = 28.0f;
-    constexpr float PEAK_THRESHOLD_OFF = 18.0f;
-
+    constexpr float PEAK_THRESHOLD = 20.0f;
     constexpr float BASS_DOMINANCE_THRESHOLD = 3.0f;
-
     constexpr float HF_TRANSIENT_THRESHOLD = 1.75f;
 
     if (N > MAX_N)
-        return is_transient;
+        return false;
 
-    auto check_channel = [&](int channel, bool& state) -> bool
+    auto check_channel = [&](int channel) -> bool
     {
         float approx[MAX_N];
-        float next[MAX_N];
 
         float detail_energy[MAX_LEVELS] = {};
         float detail_max[MAX_LEVELS] = {};
@@ -46,17 +41,17 @@ inline bool detect_transient_block_stereo(
 
         float total_energy = 0.0f;
 
-        for (int i = 0; i < N; ++i) {
-            const float x = block[i * num_channels + channel];
-
-            approx[i] = x;
-            total_energy += x * x;
+        const float* __restrict src = block.data() + channel;
+        if (num_channels == 2) {
+            for (int i = 0; i < N; ++i) approx[i] = src[2 * i];
+        } else {
+            for (int i = 0; i < N; ++i) approx[i] = src[i * num_channels];
         }
+        for (int i = 0; i < N && total_energy < 1e-10f; ++i)
+            total_energy += approx[i] * approx[i];
 
-        if (total_energy < 1e-10f) {
-            state = false;
+        if (total_energy < 1e-10f)
             return false;
-        }
 
         int len = N;
 
@@ -66,17 +61,51 @@ inline bool detect_transient_block_stereo(
             float energy = 0.0f;
             float maximum = 0.0f;
 
-            for (int i = 0; i < pairs; ++i) {
+            int i = 0;
+
+#ifdef WHA_AVX2
+            {
+                const __m256 k = _mm256_set1_ps(INV_SQRT2);
+                __m256 ve = _mm256_setzero_ps(), vm = ve;
+
+                for (; i + 8 <= pairs; i += 8) {
+                    const __m256 u = _mm256_loadu_ps(approx + 2 * i);
+                    const __m256 v = _mm256_loadu_ps(approx + 2 * i + 8);
+
+                    const __m256 x0 = _mm256_shuffle_ps(u, v, 0x88);
+                    const __m256 x1 = _mm256_shuffle_ps(u, v, 0xDD);
+
+                    const __m256 a = _mm256_mul_ps(
+                        _mm256_add_ps(x0, x1), k);
+
+                    const __m256 d = _mm256_mul_ps(
+                        _mm256_sub_ps(x0, x1), k);
+
+                    const __m256 e = _mm256_mul_ps(d, d);
+
+                    _mm256_storeu_ps(
+                        approx + i,
+                        _mm256_castpd_ps(
+                            _mm256_permute4x64_pd(
+                                _mm256_castps_pd(a), 0xD8)));
+
+                    ve = _mm256_add_ps(ve, e);
+                    vm = _mm256_max_ps(vm, e);
+                }
+
+                energy = simd::hsum(ve);
+                maximum = simd::hmax(vm);
+            }
+#endif
+
+            for (; i < pairs; ++i) {
                 const float x0 = approx[2 * i];
                 const float x1 = approx[2 * i + 1];
 
-                const float a =
-                    (x0 + x1) * INV_SQRT2;
+                const float a = (x0 + x1) * INV_SQRT2;
+                const float d = (x0 - x1) * INV_SQRT2;
 
-                const float d =
-                    (x0 - x1) * INV_SQRT2;
-
-                next[i] = a;
+                approx[i] = a;
 
                 const float e = d * d;
 
@@ -89,9 +118,6 @@ inline bool detect_transient_block_stereo(
             detail_energy[level] = energy;
             detail_max[level] = maximum;
             detail_count[level] = pairs;
-
-            for (int i = 0; i < pairs; ++i)
-                approx[i] = next[i];
 
             len = pairs;
         }
@@ -109,36 +135,26 @@ inline bool detect_transient_block_stereo(
         const float bass_dominance =
             bass_energy / (rest_energy + EPSILON);
 
-        if (bass_dominance >= BASS_DOMINANCE_THRESHOLD) {
-            state = false;
+        if (bass_dominance >= BASS_DOMINANCE_THRESHOLD)
             return false;
-        }
 
         const int hf_count = detail_count[0];
 
-        if (hf_count < HF_WINDOWS) {
-            state = false;
+        if (hf_count < HF_WINDOWS)
             return false;
-        }
 
         float hf_window_energy[HF_WINDOWS] = {};
 
-        for (int i = 0; i < hf_count; ++i) {
-            const int window =
-                (i * HF_WINDOWS) / hf_count;
-
-            const float x0 = block[
-                (2 * i) * num_channels + channel
-            ];
-
-            const float x1 = block[
-                (2 * i + 1) * num_channels + channel
-            ];
-
-            const float d =
-                (x0 - x1) * INV_SQRT2;
-
-            hf_window_energy[window] += d * d;
+        for (int window = 0, i = 0; window < HF_WINDOWS; ++window) {
+            const int end = ((window + 1) * hf_count + HF_WINDOWS - 1) / HF_WINDOWS;
+            float e = 0.0f;
+            for (; i < end; ++i) {
+                const float x0 = src[(2 * i) * num_channels];
+                const float x1 = src[(2 * i + 1) * num_channels];
+                const float d = (x0 - x1) * INV_SQRT2;
+                e += d * d;
+            }
+            hf_window_energy[window] = e;
         }
 
         float hf_total = 0.0f;
@@ -153,16 +169,13 @@ inline bool detect_transient_block_stereo(
                 hf_max = e;
         }
 
-        const float hf_mean =
-            hf_total / HF_WINDOWS;
+        const float hf_mean = hf_total / HF_WINDOWS;
 
         const float hf_transient_score =
             hf_max / (hf_mean + EPSILON);
 
-        if (hf_transient_score < HF_TRANSIENT_THRESHOLD) {
-            state = false;
+        if (hf_transient_score < HF_TRANSIENT_THRESHOLD)
             return false;
-        }
 
         float peak_score = 0.0f;
 
@@ -187,34 +200,17 @@ inline bool detect_transient_block_stereo(
                 peak_score = detail_peak;
         }
 
-        if (!state) {
-            if (peak_score > PEAK_THRESHOLD_ON)
-                state = true;
-        } else {
-            if (peak_score < PEAK_THRESHOLD_OFF)
-                state = false;
-        }
-
-        return state;
+        return peak_score > PEAK_THRESHOLD;
     };
 
-    static bool is_transient_L = false;
-    static bool is_transient_R = false;
+    const bool trans_L = check_channel(0);
 
-    const bool trans_L =
-        check_channel(0, is_transient_L);
+    if (num_channels == 1)
+        return trans_L;
 
-    bool trans_R = false;
+    const bool trans_R = check_channel(1);
 
-    if (num_channels > 1) {
-        trans_R = check_channel(1, is_transient_R);
-    } else {
-        is_transient_R = false;
-    }
-
-    is_transient = trans_L || trans_R;
-
-    return is_transient;
+    return trans_L || trans_R;
 }
 
 inline bool detect_strong_transient(const std::vector<float>& energy0,
@@ -247,3 +243,4 @@ inline bool detect_strong_transient(const std::vector<float>& energy0,
 
     return high_ratio > 0.15f && bass_ratio < 0.65f;
 }
+
