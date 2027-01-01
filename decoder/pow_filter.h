@@ -15,7 +15,7 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
-
+ 
 inline float powf(float x, float y) {
     if (x <= 0.0f) return 0.0f;
     return std::exp2f(y * std::log2f(x));
@@ -52,7 +52,7 @@ public:
     static constexpr int HOP   = 1024;
     static constexpr int NBINS = NFFT / 2 + 1;
     static constexpr int PAD   = NFFT / 2;
-
+ 
     PowCodec(int num_channels, float gamma, bool /*encode*/, float kbps_per_channel)
         : num_channels_(num_channels), gamma_(gamma),
           kbps_per_channel_(kbps_per_channel),
@@ -182,11 +182,11 @@ public:
             }
         }
     }
-
+ 
     void reset() {
         for (auto& cs : channels_) cs = ChannelState{};
     }
-
+ 
 private:
     struct alignas(64) ChannelState {
         alignas(64) float frame_buf[NFFT] = {};
@@ -367,6 +367,14 @@ private:
                 return;
             }
         }
+        float lanes[8] = {};
+        for (int i = 0; i < NBINS - 1; i += 8)
+            for (int k = 0; k < 8; ++k)
+                lanes[k] = mag_sq[i + k] > lanes[k] ? mag_sq[i + k] : lanes[k];
+        float max_mag_sq = mag_sq[NBINS - 1];
+        for (int k = 0; k < 8; ++k)
+            max_mag_sq = std::max(max_mag_sq, lanes[k]);
+#endif
 
         while (pos < frames) {
             const size_t need = static_cast<size_t>(HOP - c0.fill);
@@ -613,6 +621,14 @@ private:
                 spec_re_[1024] *= g;
                 spec_im_[1024] = 0.0f;
             }
+            g_first = VBINS;
+        }
+#endif
+        for (int i = g_first; i < NBINS; ++i) {
+            const float n = mag_sq[i] * inv_max_sq;
+            const float safe_n = n > 1e-37f ? n : 1e-37f;
+            const float g = fast_exp2f(GAIN_EXPONENT * fast_log2f(safe_n));
+            gain[i] = mag_sq[i] > EPS_SQ ? g : 0.0f;
         }
 
         if (apply_subband_enhancement_) {

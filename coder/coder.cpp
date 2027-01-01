@@ -1489,6 +1489,9 @@ size_t compress_block_adaptive_joint_into(
             prev_f_band = i;
             ++pos;
         }
+        for (int i = 0; i < active_count; ++i)
+            payload_writer.write_bits_masked(code[best][i], len[best][i]);
+    };
 
         int best = 1;
         if (active_count > 1) {

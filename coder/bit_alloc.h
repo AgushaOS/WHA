@@ -242,7 +242,7 @@ inline void allocate_bits_dual_into(
     };
     static const BitAllocTables tbl;
 
-    struct GainEntry {
+    struct GainEntry {   
         float gain;
         uint16_t idx;
         uint8_t is0;

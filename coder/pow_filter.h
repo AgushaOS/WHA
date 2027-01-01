@@ -19,6 +19,19 @@ inline float powf(float x, float y) {
 }
 
 class PowCodec {
+    static std::string wisdom_path() {
+        const std::string name = "fftw_wisdom.dat";
+        if (std::ifstream(name).good()) return name;
+#ifdef __linux__
+        char exe[4096];
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe));
+        if (n > 0 && n < static_cast<ssize_t>(sizeof(exe))) {
+            const std::string path(exe, static_cast<size_t>(n));
+            return path.substr(0, path.rfind('/') + 1) + name;
+        }
+#endif
+        return name;
+    }
 public:
     static constexpr int NFFT  = 2048;
     static constexpr int HOP   = 1024;
