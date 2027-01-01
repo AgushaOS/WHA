@@ -1,0 +1,23 @@
+LIBRARY libvlccore.dll
+EXPORTS
+    block_Alloc
+    date_Get
+    date_Increment
+    date_Init
+    date_Set
+    decoder_NewAudioBuffer
+    demux_vaControlHelper
+    es_format_Clean
+    es_format_Init
+    var_Inherit
+    vlc_Log
+    vlc_meta_AddExtra
+    vlc_meta_Delete
+    vlc_meta_Merge
+    vlc_meta_New
+    vlc_meta_Set
+    vlc_stream_Peek
+    vlc_stream_Read
+    vlc_stream_Seek
+    vlc_stream_Tell
+    vlc_stream_vaControl

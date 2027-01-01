@@ -1,0 +1,13 @@
+FROM debian:bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update -qq && \
+    apt-get install -y --no-install-recommends \
+        g++-mingw-w64-x86-64-posix \
+        gcc-mingw-w64-x86-64-posix \
+        binutils-mingw-w64-x86-64 \
+        libvlccore-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
