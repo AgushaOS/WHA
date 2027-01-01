@@ -26,7 +26,6 @@
 #include "table.h"
 #include "kidx_huff.h"
 #include "entropy_models.h"
-#include "wha_tags.h"
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -265,7 +264,6 @@ static inline void decode_wpt_huff_vec(BitReaderMSB& r, int slot,
 struct DecoderOptions {
     std::string input_wha;
     std::string output_wav;
-    std::string extract_cover;
     size_t buffer = 16384;
     bool sbr_override = false;
     float sbr_w0 = 1.0f, sbr_w1 = 9.0f;
@@ -279,7 +277,6 @@ Arguments:
 <input.wha>                  Path to compressed file
 Options:
 --output <path>              Output WAV (default: <input>.wav)
---extract-cover <path>       Extract first embedded cover art image to <path>
 --buffer <samples>           Write batch size (default 16384, max 65536)
 --sbr-weights <w0> <w1>      Override SBR weights
 --help, -h                   Show this help
@@ -298,8 +295,7 @@ static bool parse_decoder_args(int argc, char** argv, DecoderOptions& o)
             return true;
         };
         if      (a == "--help" || a == "-h") { print_help_decoder(); return false; }
-        else if (a == "--output")        { if(!need("--output")) return false; o.output_wav = argv[++i]; }
-        else if (a == "--extract-cover") { if(!need("--extract-cover")) return false; o.extract_cover = argv[++i]; }
+        else if (a == "--output")      { if(!need("--output")) return false; o.output_wav = argv[++i]; }
         else if (a == "--buffer")      { if(!need("--buffer")) return false; o.buffer = std::stoul(argv[++i]); if (o.buffer == 0) o.buffer = 16384; if (o.buffer > 65536) o.buffer = 65536; }
         else if (a == "--sbr-weights") {
             if (i + 2 >= argc) { std::cerr << "--sbr-weights needs 2 values\n"; return false; }
@@ -345,28 +341,6 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         throw std::runtime_error("Unsupported block format version (only v44 supported)");
 
     uint32_t total_frames = read_u32(f);
-
-    if ((coding_flags & wha_tags::FLAG_HAS_METADATA) != 0) {
-        wha_tags::Metadata meta = wha_tags::read_whatags_chunk(f);
-        std::cout << "Metadata (vendor: " << meta.vendor << ", "
-                  << meta.tags.size() << " tags, "
-                  << meta.pictures.size() << " pictures):\n";
-        for (const auto& [k, v] : meta.tags)
-            std::cout << "  " << k << "=" << v << "\n";
-        for (size_t pi = 0; pi < meta.pictures.size(); ++pi) {
-            const auto& p = meta.pictures[pi];
-            std::cout << "  [Picture #" << pi << "] type=" << p.type
-                      << " mime=" << p.mime << " " << p.width << "x" << p.height
-                      << " (" << p.data.size() << " bytes)\n";
-        }
-        if (!opts.extract_cover.empty() && !meta.pictures.empty()) {
-            std::ofstream cf(opts.extract_cover, std::ios::binary);
-            if (!cf) throw std::runtime_error("Cannot create cover output: " + opts.extract_cover);
-            cf.write(reinterpret_cast<const char*>(meta.pictures[0].data.data()),
-                     static_cast<std::streamsize>(meta.pictures[0].data.size()));
-            std::cout << "Extracted cover art to " << opts.extract_cover << "\n";
-        }
-    }
 
     bool speed_mode        = (coding_flags & 0x01) != 0;
     bool decoder_enable_ms  = (coding_flags & 0x02) == 0;
@@ -418,8 +392,8 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         pow_dec = std::make_unique<PowCodec>((int)num_channels, 0.85f, false,
                                              target_kbps / float(num_channels));
 
-    DirectOlaState direct_ola;
-    direct_ola.init(num_channels);
+    OverlapAddState ola;
+    ola.init(num_channels, opts.buffer);
 
     std::vector<float> write_buf, decoded;
     write_buf.reserve(opts.buffer * num_channels);
@@ -981,8 +955,11 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
                 recon_chs[ch].resize(block_size);
         }
 
-        direct_ola.add_block(recon_chs, block_size, left_overlap, right_overlap,
-                             window, window_sq, write_buf);
+        int local_start = (ola.current_pos - ola.output_pos) + (int)ola.head_offset;
+        overlap_add_block(ola, recon_chs, block_size, window, window_sq, local_start);
+        ola.current_pos += hop;
+        extract_ready_samples(ola, write_buf);
+        compact_ola_buffer(ola);
 
         if (write_buf.size() >= opts.buffer * num_channels) flush_write_buffer();
 
@@ -1029,7 +1006,7 @@ void decompress_wha_to_wav(const DecoderOptions& opts)
         prev_block_size = block_size;
     }
 
-    direct_ola.flush_tail(write_buf);
+    extract_remaining(ola, write_buf);
     flush_write_buffer();
 
     if (!speed_mode && pow_dec) {

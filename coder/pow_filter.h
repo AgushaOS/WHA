@@ -5,9 +5,14 @@
 #include <algorithm>
 #include <stdexcept>
 #include <cstring>
+#include <fftw3.h>
 #include <cfloat>
+#include <string>
+#include <fstream>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #include "simd_utils.h"
-#include "fft2048.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -19,139 +24,146 @@ inline float powf(float x, float y) {
 }
 
 class PowCodec {
+    static std::string wisdom_path() {
+        const std::string name = "fftw_wisdom.dat";
+        if (std::ifstream(name).good()) return name;
+#ifdef __linux__
+        char exe[4096];
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe));
+        if (n > 0 && n < static_cast<ssize_t>(sizeof(exe))) {
+            const std::string path(exe, static_cast<size_t>(n));
+            return path.substr(0, path.rfind('/') + 1) + name;
+        }
+#endif
+        return name;
+    }
 public:
     static constexpr int NFFT  = 2048;
     static constexpr int HOP   = 1024;
+    static constexpr int FFT_BATCH = 1;
     static constexpr int NBINS = NFFT / 2 + 1;
     static constexpr int PAD   = NFFT / 2;
 
     PowCodec(int num_channels, float gamma, float kbps_per_channel)
-        : num_channels_(num_channels), gamma_(gamma),
-          kbps_per_channel_(kbps_per_channel),
-          channels_(num_channels)
-    {
-        if (num_channels_ <= 0) throw std::runtime_error("PowCodec: bad channels");
-        if (std::fabs(gamma_ - 0.85f) > 1e-6f)
-            throw std::runtime_error("PowCodec: this optimized version requires gamma = 0.85");
+       : num_channels_(num_channels), gamma_(gamma), 
+         kbps_per_channel_(kbps_per_channel),
+         channels_(num_channels), ch_out_(num_channels)
+     {
+         if (num_channels_ <= 0) throw std::runtime_error("PowCodec: bad channels");
+         if (std::fabs(gamma_ - 0.85f) > 1e-6f)
+             throw std::runtime_error("PowCodec: this optimized version requires gamma = 0.85");
+         
+         if (kbps_per_channel_ < 48.0f) {
+             max_mag_multiplier_ = 16.0f;
+         } else if (kbps_per_channel_ < 64.0f) {
+             max_mag_multiplier_ = 4.0f;
+         } else {
+             max_mag_multiplier_ = 1.0f;
+         }
 
-        if (kbps_per_channel_ < 48.0f) {
-            max_mag_multiplier_ = 16.0f;
-        } else if (kbps_per_channel_ < 64.0f) {
-            max_mag_multiplier_ = 4.0f;
-        } else {
-            max_mag_multiplier_ = 1.0f;
-        }
+         low_bitrate_mode_ = (kbps_per_channel_ < 32.0f);
 
-        low_bitrate_mode_ = (kbps_per_channel_ < 32.0f);
+         in_     = fftwf_alloc_real(NFFT);
+         out_    = fftwf_alloc_complex(NBINS);
+         
+         if (!in_ || !out_) throw std::runtime_error("PowCodec: FFTW alloc failed");
+         
+         const std::string wisdom_file = wisdom_path();
+         fftwf_import_wisdom_from_filename(wisdom_file.c_str());
+         r2c_ = fftwf_plan_dft_r2c_1d(NFFT, in_, out_, FFTW_MEASURE | FFTW_WISDOM_ONLY);
+         c2r_ = fftwf_plan_dft_c2r_1d(NFFT, out_, in_, FFTW_MEASURE | FFTW_WISDOM_ONLY);
+         if (!r2c_ || !c2r_) {
+             if (r2c_) fftwf_destroy_plan(r2c_);
+             if (c2r_) fftwf_destroy_plan(c2r_);
+             r2c_ = fftwf_plan_dft_r2c_1d(NFFT, in_, out_, FFTW_MEASURE);
+             c2r_ = fftwf_plan_dft_c2r_1d(NFFT, out_, in_, FFTW_MEASURE);
+             fftwf_export_wisdom_to_filename(wisdom_file.c_str());
+         }
+         if (!r2c_ || !c2r_) throw std::runtime_error("PowCodec: FFTW plan failed");
 
-        /* Pre-trigger static FFT2048 table initialization */
-        (void)wha_fft::tables2048();
+         win_.resize(NFFT);
+         win_scaled_.resize(NFFT);
+         win_sq_.resize(NFFT);
+         inv_win_norm_.resize(HOP);
+         constexpr float inv_nfft = 1.0f / static_cast<float>(NFFT);
+         for (int i = 0; i < NFFT; ++i) {
+             float s = std::sin((float)M_PI * (float)i / (float)NFFT);
+             win_[i] = std::sqrt(std::sin((float)(M_PI / 2.0) * s * s));
+             win_scaled_[i] = win_[i] * inv_nfft;
+             win_sq_[i] = win_[i] * win_[i];
+         }
+         for (int i = 0; i < HOP; ++i) {
+             const float wn = win_sq_[i] + win_sq_[i + HOP];
+             inv_win_norm_[i] = (wn > 1e-12f) ? (1.0f / wn) : 0.0f;
+         }
 
-        constexpr float inv_nfft = 1.0f / static_cast<float>(NFFT);
-        alignas(64) float win_sq[NFFT];
-        for (int i = 0; i < NFFT; ++i) {
-            float s = std::sin(static_cast<float>(M_PI) * static_cast<float>(i) / static_cast<float>(NFFT));
-            win_[i] = std::sqrt(std::sin(static_cast<float>(M_PI / 2.0) * s * s));
-            win_sq[i] = win_[i] * win_[i];
-        }
-        for (int i = 0; i < HOP; ++i) {
-            const float wn = win_sq[i] + win_sq[i + HOP];
-            const float inv_wn = (wn > 1e-12f) ? (1.0f / wn) : 0.0f;
-            win_first_norm_[i]  = win_[i]       * inv_nfft * inv_wn;
-            win_second_norm_[i] = win_[i + HOP] * inv_nfft * inv_wn;
-        }
+         for (auto& ch : channels_) {
+             ch.queue.reserve(12288);
+             ch.acc.reserve(12288);
+         }
+     }
+
+    ~PowCodec() {
+        if (r2c_) fftwf_destroy_plan(r2c_);
+        if (c2r_) fftwf_destroy_plan(c2r_);
+        fftwf_free(in_); fftwf_free(out_);
     }
-
-    ~PowCodec() = default;
 
     PowCodec(const PowCodec&) = delete;
     PowCodec& operator=(const PowCodec&) = delete;
 
-    void process(const float* __restrict in, size_t frames, std::vector<float>& out) {
+    void process(const float* in, size_t frames, std::vector<float>& out) {
         if (frames == 0) return;
-        out.reserve(out.size() + frames * static_cast<size_t>(num_channels_));
-
+        out.reserve(out.size() + frames * num_channels_);
         if (num_channels_ == 2) {
-            processStereo(in, frames, out);
-            return;
+            size_t old0 = channels_[0].queue.size();
+            size_t old1 = channels_[1].queue.size();
+            channels_[0].queue.resize(old0 + frames);
+            channels_[1].queue.resize(old1 + frames);
+            float* q0 = channels_[0].queue.data() + old0;
+            float* q1 = channels_[1].queue.data() + old1;
+            size_t f = 0;
+#ifdef WHA_AVX2
+            for (; f + 8 <= frames; f += 8) {
+                const __m256 a = _mm256_loadu_ps(in + 2 * f);
+                const __m256 b = _mm256_loadu_ps(in + 2 * f + 8);
+                const __m256 c0 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(a, b, 0x88)), 0xD8));
+                const __m256 c1 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(a, b, 0xDD)), 0xD8));
+                _mm256_storeu_ps(q0 + f, c0);
+                _mm256_storeu_ps(q1 + f, c1);
+            }
+#endif
+            for (; f < frames; ++f) {
+                q0[f] = in[2 * f];
+                q1[f] = in[2 * f + 1];
+            }
+            channels_[0].total_in += frames;
+            channels_[1].total_in += frames;
+        } else if (num_channels_ == 1) {
+            size_t old0 = channels_[0].queue.size();
+            channels_[0].queue.resize(old0 + frames);
+            std::memcpy(channels_[0].queue.data() + old0, in, frames * sizeof(float));
+            channels_[0].total_in += frames;
+        } else {
+            for (int c = 0; c < num_channels_; ++c) {
+                size_t old_size = channels_[c].queue.size();
+                channels_[c].queue.resize(old_size + frames);
+                for (size_t f = 0; f < frames; ++f)
+                    channels_[c].queue[old_size + f] = in[f * num_channels_ + c];
+                channels_[c].total_in += frames;
+            }
         }
-        if (num_channels_ == 1) {
-            processMono(in, frames, out);
-            return;
-        }
-        processGeneric(in, frames, out);
+        for (auto& channel_out : ch_out_)
+            channel_out.clear();
+        processChannels(false);
+        interleaveOutput(out);
     }
 
     void flush(std::vector<float>& out) {
-        const int64_t total_in = channels_[0].total_in;
-        if (total_in == 0) return;
-
-        if (!channels_[0].seeded) {
-            for (int c = 0; c < num_channels_; ++c) {
-                ChannelState& cs = channels_[c];
-                std::memset(cs.frame_buf, 0, HOP * sizeof(float));
-                if (cs.fill < HOP)
-                    std::memset(cs.frame_buf + HOP + cs.fill, 0,
-                                static_cast<size_t>(HOP - cs.fill) * sizeof(float));
-                processFrame(cs.frame_buf, cs.prev_ola, nullptr, false);
-                std::memcpy(cs.frame_buf, cs.frame_buf + HOP, HOP * sizeof(float));
-                cs.fill = 0;
-                cs.seeded = true;
-            }
-        }
-
-        const size_t ch = static_cast<size_t>(num_channels_);
-        alignas(64) float hop0[HOP];
-        alignas(64) float hop1[HOP];
-        std::vector<float> hop_gen;
-        if (num_channels_ > 2) hop_gen.resize(ch * HOP);
-
-        while (channels_[0].emitted < total_in) {
-            const size_t n_emit = static_cast<size_t>(
-                std::min<int64_t>(HOP, total_in - channels_[0].emitted));
-            if (num_channels_ == 2) {
-                for (int c = 0; c < 2; ++c) {
-                    ChannelState& cs = channels_[c];
-                    if (cs.fill < HOP)
-                        std::memset(cs.frame_buf + HOP + cs.fill, 0,
-                                    static_cast<size_t>(HOP - cs.fill) * sizeof(float));
-                    processFrame(cs.frame_buf, cs.prev_ola, (c == 0) ? hop0 : hop1, true);
-                    std::memcpy(cs.frame_buf, cs.frame_buf + HOP, HOP * sizeof(float));
-                    cs.fill = 0;
-                    cs.emitted += static_cast<int64_t>(n_emit);
-                }
-                appendStereoInterleaved(out, hop0, hop1, n_emit);
-            } else if (num_channels_ == 1) {
-                ChannelState& cs = channels_[0];
-                if (cs.fill < HOP)
-                    std::memset(cs.frame_buf + HOP + cs.fill, 0,
-                                static_cast<size_t>(HOP - cs.fill) * sizeof(float));
-                processFrame(cs.frame_buf, cs.prev_ola, hop0, true);
-                std::memcpy(cs.frame_buf, cs.frame_buf + HOP, HOP * sizeof(float));
-                cs.fill = 0;
-                cs.emitted += static_cast<int64_t>(n_emit);
-                const size_t old_sz = out.size();
-                out.resize(old_sz + n_emit);
-                std::memcpy(out.data() + old_sz, hop0, n_emit * sizeof(float));
-            } else {
-                for (int c = 0; c < num_channels_; ++c) {
-                    ChannelState& cs = channels_[c];
-                    if (cs.fill < HOP)
-                        std::memset(cs.frame_buf + HOP + cs.fill, 0,
-                                    static_cast<size_t>(HOP - cs.fill) * sizeof(float));
-                    processFrame(cs.frame_buf, cs.prev_ola, hop_gen.data() + static_cast<size_t>(c) * HOP, true);
-                    std::memcpy(cs.frame_buf, cs.frame_buf + HOP, HOP * sizeof(float));
-                    cs.fill = 0;
-                    cs.emitted += static_cast<int64_t>(n_emit);
-                }
-                const size_t old_sz = out.size();
-                out.resize(old_sz + n_emit * ch);
-                float* dst = out.data() + old_sz;
-                for (size_t i = 0; i < n_emit; ++i)
-                    for (int c = 0; c < num_channels_; ++c)
-                        dst[i * ch + static_cast<size_t>(c)] = hop_gen[static_cast<size_t>(c) * HOP + i];
-            }
-        }
+        for (auto& channel_out : ch_out_)
+            channel_out.clear();
+        processChannels(true);
+        interleaveOutput(out);
     }
 
     void reset() {
@@ -159,345 +171,328 @@ public:
     }
 
 private:
-    struct alignas(64) ChannelState {
-        alignas(64) float frame_buf[NFFT] = {};
-        alignas(64) float prev_ola[HOP]   = {};
-        int     fill     = 0;
-        int64_t total_in = 0;
-        int64_t emitted  = 0;
-        bool    seeded   = false;
+    struct ChannelState {
+        std::vector<float> queue;
+        std::vector<float> acc;
+        int64_t queue_start = 0;
+        int64_t acc_start   = 0;
+        int64_t next_frame  = 0;
+        int64_t emitted     = 0;
+        int64_t total_in    = 0;
+        bool seeded      = false;
+        bool tail_padded = false;
     };
 
-    int   num_channels_;
+    int num_channels_;
     float gamma_;
-    float kbps_per_channel_;
-    float max_mag_multiplier_ = 1.0f;
-    bool  low_bitrate_mode_   = false;
-
+    float kbps_per_channel_; 
+    float max_mag_multiplier_ = 1.0f; 
+    bool low_bitrate_mode_ = false;
+    
     std::vector<ChannelState> channels_;
+    std::vector<std::vector<float>> ch_out_; 
+    fftwf_plan r2c_{};
+    fftwf_plan c2r_{};
+    float* in_ = nullptr;
+    fftwf_complex* out_ = nullptr;
+    std::vector<float> win_;
+    std::vector<float> win_scaled_;
+    std::vector<float> win_sq_;
+    std::vector<float> inv_win_norm_;
 
-    alignas(64) float win_[NFFT];
-    alignas(64) float win_first_norm_[HOP];
-    alignas(64) float win_second_norm_[HOP];
-
-    /* Scratch buffers for FFT (16 KB total, L1-resident) */
-    alignas(64) float spec_re_[1040];
-    alignas(64) float spec_im_[1040];
-    alignas(64) float tmp_re_[1040];
-    alignas(64) float tmp_im_[1040];
-    alignas(64) float mags_[1040];
-
-    static inline void deinterleaveStereo(const float* __restrict in,
-                                          float* __restrict q0,
-                                          float* __restrict q1,
-                                          size_t n) {
-        size_t f = 0;
-#if defined(__AVX512F__)
-        const __m512i idx_ev = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
-        const __m512i idx_od = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
-        for (; f + 16 <= n; f += 16) {
-            const __m512 a = _mm512_loadu_ps(in + 2 * f);
-            const __m512 b = _mm512_loadu_ps(in + 2 * f + 16);
-            _mm512_storeu_ps(q0 + f, _mm512_permutex2var_ps(a, idx_ev, b));
-            _mm512_storeu_ps(q1 + f, _mm512_permutex2var_ps(a, idx_od, b));
-        }
-#elif defined(WHA_AVX2)
-        for (; f + 8 <= n; f += 8) {
-            const __m256 a = _mm256_loadu_ps(in + 2 * f);
-            const __m256 b = _mm256_loadu_ps(in + 2 * f + 8);
-            const __m256 c0 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(a, b, 0x88)), 0xD8));
-            const __m256 c1 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(a, b, 0xDD)), 0xD8));
-            _mm256_storeu_ps(q0 + f, c0);
-            _mm256_storeu_ps(q1 + f, c1);
-        }
+    void interleaveOutput(std::vector<float>& out) {
+        const size_t n_out = ch_out_.empty() ? 0 : ch_out_[0].size();
+        if (n_out == 0) return;
+        size_t out_old_size = out.size();
+        out.resize(out_old_size + n_out * num_channels_);
+        float* dst = out.data() + out_old_size;
+        if (num_channels_ == 2) {
+            const float* s0 = ch_out_[0].data();
+            const float* s1 = ch_out_[1].data();
+            size_t f = 0;
+#ifdef WHA_AVX2
+            for (; f + 8 <= n_out; f += 8) {
+                const __m256 a = _mm256_loadu_ps(s0 + f);
+                const __m256 b = _mm256_loadu_ps(s1 + f);
+                const __m256 lo = _mm256_unpacklo_ps(a, b);
+                const __m256 hi = _mm256_unpackhi_ps(a, b);
+                _mm256_storeu_ps(dst + 2 * f,     _mm256_permute2f128_ps(lo, hi, 0x20));
+                _mm256_storeu_ps(dst + 2 * f + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+            }
 #endif
-        for (; f < n; ++f) {
-            q0[f] = in[2 * f];
-            q1[f] = in[2 * f + 1];
-        }
-    }
-
-    static inline void appendStereoInterleaved(std::vector<float>& out,
-                                               const float* __restrict s0,
-                                               const float* __restrict s1,
-                                               size_t n) {
-        const size_t old_sz = out.size();
-        out.resize(old_sz + n * 2);
-        float* __restrict dst = out.data() + old_sz;
-        size_t f = 0;
-#if defined(__AVX512F__)
-        const __m512i idx_lo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
-        const __m512i idx_hi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
-        for (; f + 16 <= n; f += 16) {
-            const __m512 a = _mm512_loadu_ps(s0 + f);
-            const __m512 b = _mm512_loadu_ps(s1 + f);
-            _mm512_storeu_ps(dst + 2 * f,      _mm512_permutex2var_ps(a, idx_lo, b));
-            _mm512_storeu_ps(dst + 2 * f + 16, _mm512_permutex2var_ps(a, idx_hi, b));
-        }
-#elif defined(WHA_AVX2)
-        for (; f + 8 <= n; f += 8) {
-            const __m256 a = _mm256_loadu_ps(s0 + f);
-            const __m256 b = _mm256_loadu_ps(s1 + f);
-            const __m256 lo = _mm256_unpacklo_ps(a, b);
-            const __m256 hi = _mm256_unpackhi_ps(a, b);
-            _mm256_storeu_ps(dst + 2 * f,     _mm256_permute2f128_ps(lo, hi, 0x20));
-            _mm256_storeu_ps(dst + 2 * f + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
-        }
-#endif
-        for (; f < n; ++f) {
-            dst[2 * f]     = s0[f];
-            dst[2 * f + 1] = s1[f];
-        }
-    }
-
-    inline void seedChannel(ChannelState& cs, float x_next) {
-        cs.frame_buf[0] = x_next;
-        for (int i = 1; i < HOP; ++i)
-            cs.frame_buf[i] = cs.frame_buf[NFFT - i];
-        processFrame(cs.frame_buf, cs.prev_ola, nullptr, false);
-        std::memcpy(cs.frame_buf, cs.frame_buf + HOP, HOP * sizeof(float));
-        cs.frame_buf[HOP] = x_next;
-        cs.fill = 1;
-        cs.seeded = true;
-    }
-
-    void processStereo(const float* __restrict in, size_t frames, std::vector<float>& out) {
-        ChannelState& c0 = channels_[0];
-        ChannelState& c1 = channels_[1];
-        c0.total_in += static_cast<int64_t>(frames);
-        c1.total_in += static_cast<int64_t>(frames);
-
-        alignas(64) float hop0[HOP];
-        alignas(64) float hop1[HOP];
-        size_t pos = 0;
-
-        if (!c0.seeded) {
-            const size_t need = static_cast<size_t>(HOP - c0.fill);
-            const size_t take = std::min(frames - pos, need);
-            if (take > 0) {
-                deinterleaveStereo(in + 2 * pos,
-                                   c0.frame_buf + HOP + c0.fill,
-                                   c1.frame_buf + HOP + c1.fill, take);
-                c0.fill += static_cast<int>(take);
-                c1.fill += static_cast<int>(take);
-                pos += take;
+            for (; f < n_out; ++f) {
+                dst[2 * f]     = s0[f];
+                dst[2 * f + 1] = s1[f];
             }
-            if (c0.fill == HOP && pos < frames) {
-                seedChannel(c0, in[2 * pos]);
-                seedChannel(c1, in[2 * pos + 1]);
-                ++pos;
-            } else {
-                return;
-            }
-        }
-
-        while (pos < frames) {
-            const size_t need = static_cast<size_t>(HOP - c0.fill);
-            const size_t take = std::min(frames - pos, need);
-            deinterleaveStereo(in + 2 * pos,
-                               c0.frame_buf + HOP + c0.fill,
-                               c1.frame_buf + HOP + c1.fill, take);
-            c0.fill += static_cast<int>(take);
-            c1.fill += static_cast<int>(take);
-            pos += take;
-
-            if (c0.fill == HOP) {
-                processFrame(c0.frame_buf, c0.prev_ola, hop0, true);
-                processFrame(c1.frame_buf, c1.prev_ola, hop1, true);
-                std::memcpy(c0.frame_buf, c0.frame_buf + HOP, HOP * sizeof(float));
-                std::memcpy(c1.frame_buf, c1.frame_buf + HOP, HOP * sizeof(float));
-                c0.fill = 0;
-                c1.fill = 0;
-                c0.emitted += HOP;
-                c1.emitted += HOP;
-                appendStereoInterleaved(out, hop0, hop1, HOP);
-            }
-        }
-    }
-
-    void processMono(const float* __restrict in, size_t frames, std::vector<float>& out) {
-        ChannelState& c0 = channels_[0];
-        c0.total_in += static_cast<int64_t>(frames);
-
-        alignas(64) float hop0[HOP];
-        size_t pos = 0;
-
-        if (!c0.seeded) {
-            const size_t need = static_cast<size_t>(HOP - c0.fill);
-            const size_t take = std::min(frames - pos, need);
-            if (take > 0) {
-                std::memcpy(c0.frame_buf + HOP + c0.fill, in + pos, take * sizeof(float));
-                c0.fill += static_cast<int>(take);
-                pos += take;
-            }
-            if (c0.fill == HOP && pos < frames) {
-                seedChannel(c0, in[pos]);
-                ++pos;
-            } else {
-                return;
-            }
-        }
-
-        while (pos < frames) {
-            const size_t need = static_cast<size_t>(HOP - c0.fill);
-            const size_t take = std::min(frames - pos, need);
-            std::memcpy(c0.frame_buf + HOP + c0.fill, in + pos, take * sizeof(float));
-            c0.fill += static_cast<int>(take);
-            pos += take;
-
-            if (c0.fill == HOP) {
-                processFrame(c0.frame_buf, c0.prev_ola, hop0, true);
-                std::memcpy(c0.frame_buf, c0.frame_buf + HOP, HOP * sizeof(float));
-                c0.fill = 0;
-                c0.emitted += HOP;
-                const size_t old_sz = out.size();
-                out.resize(old_sz + HOP);
-                std::memcpy(out.data() + old_sz, hop0, HOP * sizeof(float));
-            }
-        }
-    }
-
-    void processGeneric(const float* __restrict in, size_t frames, std::vector<float>& out) {
-        const size_t ch = static_cast<size_t>(num_channels_);
-        for (int c = 0; c < num_channels_; ++c)
-            channels_[c].total_in += static_cast<int64_t>(frames);
-
-        std::vector<float> hop_gen(ch * HOP);
-        size_t pos = 0;
-
-        if (!channels_[0].seeded) {
-            const size_t need = static_cast<size_t>(HOP - channels_[0].fill);
-            const size_t take = std::min(frames - pos, need);
-            if (take > 0) {
-                for (int c = 0; c < num_channels_; ++c) {
-                    float* dst = channels_[c].frame_buf + HOP + channels_[c].fill;
-                    for (size_t i = 0; i < take; ++i)
-                        dst[i] = in[(pos + i) * ch + static_cast<size_t>(c)];
-                    channels_[c].fill += static_cast<int>(take);
-                }
-                pos += take;
-            }
-            if (channels_[0].fill == HOP && pos < frames) {
+        } else if (num_channels_ == 1) {
+            std::memcpy(dst, ch_out_[0].data(), n_out * sizeof(float));
+        } else {
+            for (size_t f = 0; f < n_out; ++f)
                 for (int c = 0; c < num_channels_; ++c)
-                    seedChannel(channels_[c], in[pos * ch + static_cast<size_t>(c)]);
-                ++pos;
-            } else {
-                return;
-            }
-        }
-
-        while (pos < frames) {
-            const size_t need = static_cast<size_t>(HOP - channels_[0].fill);
-            const size_t take = std::min(frames - pos, need);
-            for (int c = 0; c < num_channels_; ++c) {
-                float* dst = channels_[c].frame_buf + HOP + channels_[c].fill;
-                for (size_t i = 0; i < take; ++i)
-                    dst[i] = in[(pos + i) * ch + static_cast<size_t>(c)];
-                channels_[c].fill += static_cast<int>(take);
-            }
-            pos += take;
-
-            if (channels_[0].fill == HOP) {
-                for (int c = 0; c < num_channels_; ++c) {
-                    ChannelState& cs = channels_[c];
-                    processFrame(cs.frame_buf, cs.prev_ola, hop_gen.data() + static_cast<size_t>(c) * HOP, true);
-                    std::memcpy(cs.frame_buf, cs.frame_buf + HOP, HOP * sizeof(float));
-                    cs.fill = 0;
-                    cs.emitted += HOP;
-                }
-                const size_t old_sz = out.size();
-                out.resize(old_sz + HOP * ch);
-                float* dst = out.data() + old_sz;
-                for (size_t i = 0; i < HOP; ++i)
-                    for (int c = 0; c < num_channels_; ++c)
-                        dst[i * ch + static_cast<size_t>(c)] = hop_gen[static_cast<size_t>(c) * HOP + i];
-            }
+                    dst[f * num_channels_ + c] = ch_out_[c][f];
         }
     }
 
-    void processFrame(const float* __restrict frame,
-                      float* __restrict prev_ola,
-                      float* __restrict out_hop,
-                      bool emit_hop) {
-        constexpr float EPS    = 1e-15f;
+    void processFrame(const float* frame) {
+        constexpr float EPS = 1e-15f;
         constexpr float EPS_SQ = EPS * EPS;
         const float pow_gamma = low_bitrate_mode_ ? 0.75f : gamma_;
         const float SCALE_EXPONENT = (pow_gamma - 1.0f) * 0.5f;
+#ifdef WHA_AVX2
+        for (int i = 0; i < NFFT; i += 8)
+            _mm256_store_ps(in_ + i, _mm256_mul_ps(_mm256_loadu_ps(frame + i), _mm256_loadu_ps(win_.data() + i)));
+#else
+        for (int i = 0; i < NFFT; ++i)
+            in_[i] = frame[i] * win_[i];
+#endif
+        fftwf_execute(r2c_);
 
-        wha_fft::r2c_2048_windowed(frame, win_, spec_re_, spec_im_, tmp_re_, tmp_im_);
+#ifdef WHA_AVX2
+        constexpr int VBINS = NBINS & ~7;
+        float* spec = reinterpret_cast<float*>(out_);
+        alignas(32) float mags[VBINS];   
 
-        /* Pure SoA magnitude^2 + max_mag_sq + spectral scaling (zero AoS shuffle!) */
-        float max_mag_sq = 0.0f;
-#if defined(__AVX512F__)
-        __m512 vmax = _mm512_setzero_ps();
-        for (int i = 0; i < 1024; i += 16) {
-            const __m512 re = _mm512_load_ps(spec_re_ + i);
-            const __m512 im = _mm512_load_ps(spec_im_ + i);
-            const __m512 m  = _mm512_fmadd_ps(im, im, _mm512_mul_ps(re, re));
-            _mm512_store_ps(mags_ + i, m);
-            vmax = _mm512_max_ps(vmax, m);
-        }
-        max_mag_sq = _mm512_reduce_max_ps(vmax);
-        const float nyq_m = spec_re_[1024] * spec_re_[1024];
-        if (nyq_m > max_mag_sq) max_mag_sq = nyq_m;
-
-        float max_mag = (max_mag_sq > EPS_SQ) ? std::sqrt(max_mag_sq) : EPS;
-        max_mag *= max_mag_multiplier_;
-        const float inv_max_sq = 1.0f / (max_mag * max_mag);
-
-        const __m512 vinv = _mm512_set1_ps(inv_max_sq);
-        const __m512 vexp = _mm512_set1_ps(SCALE_EXPONENT);
-        const __m512 veps = _mm512_set1_ps(EPS_SQ);
-        const __m512 vmin = _mm512_set1_ps(FLT_MIN);
-        for (int i = 0; i < 1024; i += 16) {
-            const __m512 m = _mm512_load_ps(mags_ + i);
-            const __m512 x = _mm512_max_ps(_mm512_mul_ps(m, vinv), vmin);
-            const __mmask16 gt = _mm512_cmp_ps_mask(m, veps, _CMP_GT_OQ);
-            const __m512 sc = _mm512_maskz_mov_ps(gt, simd::pow_ps(x, vexp));
-            _mm512_store_ps(spec_re_ + i, _mm512_mul_ps(_mm512_load_ps(spec_re_ + i), sc));
-            _mm512_store_ps(spec_im_ + i, _mm512_mul_ps(_mm512_load_ps(spec_im_ + i), sc));
-        }
-#elif defined(WHA_AVX2)
         __m256 vmax = _mm256_setzero_ps();
-        for (int i = 0; i < 1024; i += 8) {
-            const __m256 re = _mm256_load_ps(spec_re_ + i);
-            const __m256 im = _mm256_load_ps(spec_im_ + i);
-            const __m256 m  = _mm256_fmadd_ps(im, im, _mm256_mul_ps(re, re));
-            _mm256_store_ps(mags_ + i, m);
+        for (int i = 0; i < VBINS; i += 8) {
+            const __m256 a = _mm256_loadu_ps(spec + 2 * i);
+            const __m256 b = _mm256_loadu_ps(spec + 2 * i + 8);
+            const __m256 m = _mm256_hadd_ps(_mm256_mul_ps(a, a), _mm256_mul_ps(b, b));
+            _mm256_store_ps(mags + i, m);
             vmax = _mm256_max_ps(vmax, m);
         }
-        max_mag_sq = simd::hmax(vmax);
-        const float nyq_m = spec_re_[1024] * spec_re_[1024];
-        if (nyq_m > max_mag_sq) max_mag_sq = nyq_m;
+        float max_mag_sq = simd::hmax(vmax);
+        for (int i = VBINS; i < NBINS; ++i)
+            max_mag_sq = std::max(max_mag_sq, out_[i][0] * out_[i][0] + out_[i][1] * out_[i][1]);
+#else
+        float max_mag_sq = 0.0f;
+        for (int i = 0; i < NBINS; ++i) {
+            const float re = out_[i][0];
+            const float im = out_[i][1];
+            max_mag_sq = std::max(max_mag_sq, re * re + im * im);
+        }
+#endif
 
-        float max_mag = (max_mag_sq > EPS_SQ) ? std::sqrt(max_mag_sq) : EPS;
+        float max_mag = EPS;
+        if (max_mag_sq > EPS_SQ)
+            max_mag = std::sqrt(max_mag_sq);
         max_mag *= max_mag_multiplier_;
         const float inv_max_sq = 1.0f / (max_mag * max_mag);
 
+        int first = 0;
+#ifdef WHA_AVX2
         const __m256 vinv = _mm256_set1_ps(inv_max_sq);
         const __m256 vexp = _mm256_set1_ps(SCALE_EXPONENT);
         const __m256 veps = _mm256_set1_ps(EPS_SQ);
         const __m256 vmin = _mm256_set1_ps(FLT_MIN);
-        for (int i = 0; i < 1024; i += 8) {
-            const __m256 m = _mm256_load_ps(mags_ + i);
+        for (int i = 0; i < VBINS; i += 8) {
+            const __m256 m = _mm256_load_ps(mags + i);
             const __m256 x = _mm256_max_ps(_mm256_mul_ps(m, vinv), vmin);
-            const __m256 sc = _mm256_and_ps(simd::pow_ps(x, vexp),
-                                            _mm256_cmp_ps(m, veps, _CMP_GT_OQ));
-            _mm256_store_ps(spec_re_ + i, _mm256_mul_ps(_mm256_load_ps(spec_re_ + i), sc));
-            _mm256_store_ps(spec_im_ + i, _mm256_mul_ps(_mm256_load_ps(spec_im_ + i), sc));
+            const __m256 scale = _mm256_and_ps(simd::pow_ps(x, vexp),
+                                               _mm256_cmp_ps(m, veps, _CMP_GT_OQ));
+            float* pa = spec + 2 * i;
+            float* pb = pa + 8;
+            _mm256_storeu_ps(pa, _mm256_mul_ps(_mm256_loadu_ps(pa), _mm256_unpacklo_ps(scale, scale)));
+            _mm256_storeu_ps(pb, _mm256_mul_ps(_mm256_loadu_ps(pb), _mm256_unpackhi_ps(scale, scale)));
         }
+        first = VBINS;
 #endif
-        const float nyq_sc = (nyq_m > EPS_SQ) ? powf(nyq_m * inv_max_sq, SCALE_EXPONENT) : 0.0f;
-        spec_re_[1024] *= nyq_sc;
-        spec_im_[1024] = 0.0f;
-
-        /* Reuse mags_/tmp_re_? No, keep tmp_re_/tmp_im_ + separate scratch or reuse spec_re_?
-           Note: c2r_2048_ola reads spec_re_/spec_im_ into a_re/a_im (tmp_re_/tmp_im_) FIRST,
-           then FFTs a -> b (into spec_re_/spec_im_ — safe because spec is no longer read!). */
-        wha_fft::c2r_2048_ola(spec_re_, spec_im_,
-                              tmp_re_, tmp_im_,
-                              spec_re_, spec_im_,
-                              win_first_norm_, win_second_norm_,
-                              prev_ola, out_hop, emit_hop);
+        for (int i = first; i < NBINS; ++i) {
+            const float re = out_[i][0];
+            const float im = out_[i][1];
+            const float mag_sq = re * re + im * im;
+            const float scale = mag_sq > EPS_SQ
+                ? powf(mag_sq * inv_max_sq, SCALE_EXPONENT) : 0.0f;
+            out_[i][0] = re * scale;
+            out_[i][1] = im * scale;
+        }
+        fftwf_execute(c2r_);
     }
+
+    void ensureAcc(ChannelState& cs, int64_t end_pos) {
+        const int64_t cur_end = cs.acc_start + (int64_t)cs.acc.size();
+        if (end_pos <= cur_end) return;
+        const size_t new_size = (size_t)(end_pos - cs.acc_start);
+        cs.acc.resize(new_size, 0.0f);
+    }
+
+    void prepareChannel(ChannelState& cs, bool final) {
+        if (!cs.seeded) {
+            if (cs.queue.size() < (size_t)PAD + 1 && !final) return;
+            const int have = (int)cs.queue.size();
+            cs.queue.resize(static_cast<size_t>(PAD + have));
+            std::memmove(cs.queue.data() + PAD, cs.queue.data(), static_cast<size_t>(have) * sizeof(float));
+            if (have >= PAD + 1) {
+                for (int i = 0; i < PAD; ++i)
+                    cs.queue[i] = cs.queue[PAD + PAD - i];
+            } else {
+                std::memset(cs.queue.data(), 0, static_cast<size_t>(PAD) * sizeof(float));
+            }
+            cs.queue_start = 0;
+            cs.next_frame = 0;
+            cs.seeded = true;
+        }
+
+        if (final && !cs.tail_padded) {
+            cs.tail_padded = true;
+            if (cs.queue_start == 0) {
+                const int64_t real_end = (int64_t)PAD + cs.total_in;
+                if ((int64_t)cs.queue.size() < real_end)
+                    cs.queue.resize((size_t)real_end, 0.0f);
+                if (cs.total_in >= (int64_t)PAD + 2) {
+                    for (int i = 0; i < PAD; ++i) {
+                        const int64_t idx = real_end - 2 - i;
+                        float v = (idx >= 0 && idx < (int64_t)cs.queue.size()) ? cs.queue[(size_t)idx] : 0.0f;
+                        cs.queue.push_back(v);
+                    }
+                } else {
+                    cs.queue.resize(cs.queue.size() + (size_t)PAD, 0.0f);
+                }
+            } else {
+                cs.queue.resize(cs.queue.size() + (size_t)NFFT + (size_t)PAD, 0.0f);
+            }
+        }
+    }
+
+    void processChannels(bool final) {
+        for (auto& cs : channels_)
+            prepareChannel(cs, final);
+
+        while (true) {
+            const int64_t next_frame = channels_[0].next_frame;
+            const int64_t input_end = PAD + channels_[0].total_in;
+            if (final && next_frame >= input_end)
+                break;
+
+            int batch_frames = 0;
+            while (batch_frames < FFT_BATCH) {
+                const int64_t frame_pos = next_frame +
+                    static_cast<int64_t>(batch_frames) * HOP;
+                if (final && frame_pos >= input_end)
+                    break;
+
+                bool frame_available = true;
+                for (int channel = 0; channel < num_channels_; ++channel) {
+                    ChannelState& cs = channels_[channel];
+                    if (cs.next_frame != next_frame ||
+                        cs.total_in != channels_[0].total_in)
+                        throw std::runtime_error("POW channel frame states diverged");
+
+                    int64_t q_idx = frame_pos - cs.queue_start;
+                    if (q_idx < 0) {
+                        cs.queue_start = frame_pos;
+                        q_idx = 0;
+                    }
+                    const int64_t avail =
+                        static_cast<int64_t>(cs.queue.size()) - q_idx;
+                    if (avail < NFFT) {
+                        if (!final) {
+                            frame_available = false;
+                            break;
+                        }
+                        cs.queue.resize(static_cast<size_t>(q_idx + NFFT), 0.0f);
+                    }
+
+                }
+                if (!frame_available)
+                    break;
+                ++batch_frames;
+            }
+
+            if (batch_frames == 0 || (!final && batch_frames < FFT_BATCH))
+                break;
+
+            for (int channel = 0; channel < num_channels_; ++channel) {
+                ChannelState& cs = channels_[channel];
+                for (int frame = 0; frame < batch_frames; ++frame) {
+                    const int64_t frame_pos = next_frame +
+                        static_cast<int64_t>(frame) * HOP;
+                    const int64_t q_idx = frame_pos - cs.queue_start;
+                    processFrame(cs.queue.data() + q_idx);
+                    ensureAcc(cs, frame_pos + NFFT);
+                    const int64_t a_idx = frame_pos - cs.acc_start;
+                    float* acc_ptr = cs.acc.data() + a_idx;
+#ifdef WHA_AVX2
+                    for (int i = 0; i < NFFT; i += 8) {
+                        const __m256 o = _mm256_load_ps(in_ + i);
+                        const __m256 w = _mm256_loadu_ps(win_scaled_.data() + i);
+                        const __m256 a = _mm256_loadu_ps(acc_ptr + i);
+                        _mm256_storeu_ps(acc_ptr + i, _mm256_fmadd_ps(o, w, a));
+                    }
+#else
+                    for (int i = 0; i < NFFT; ++i)
+                        acc_ptr[i] += in_[i] * win_scaled_[i];
+#endif
+                }
+                cs.next_frame += static_cast<int64_t>(batch_frames) * HOP;
+            }
+        }
+
+        for (int channel = 0; channel < num_channels_; ++channel) {
+            ChannelState& cs = channels_[channel];
+            std::vector<float>& out = ch_out_[channel];
+            const int64_t input_end = PAD + cs.total_in;
+            const int64_t finalized = cs.next_frame;
+            int64_t emit_end = std::min(finalized, input_end);
+            if (emit_end < cs.emitted)
+                emit_end = cs.emitted;
+            const int64_t emit_start =
+                std::min(emit_end, std::max<int64_t>(cs.emitted, PAD));
+            const size_t output_start = out.size();
+            const size_t output_count = static_cast<size_t>(emit_end - emit_start);
+            out.resize(output_start + output_count);
+            float* dst = out.data() + output_start;
+            for (int64_t p = emit_start; p < emit_end; ) {
+                const int64_t phase = p % HOP;
+                const int64_t n = std::min<int64_t>(HOP - phase, emit_end - p);
+                const float* src = cs.acc.data() + (p - cs.acc_start);
+                const float* w0 = win_sq_.data() + phase;
+                if (p < HOP) {
+                    for (int64_t i = 0; i < n; ++i) dst[i] = src[i] / w0[i];
+                } else {
+                    const float* invw = inv_win_norm_.data() + phase;
+                    int64_t i = 0;
+#ifdef WHA_AVX2
+                    for (; i + 8 <= n; i += 8)
+                        _mm256_storeu_ps(dst + i, _mm256_mul_ps(_mm256_loadu_ps(src + i), _mm256_loadu_ps(invw + i)));
+#endif
+                    for (; i < n; ++i) dst[i] = src[i] * invw[i];
+                }
+                dst += n;
+                p += n;
+            }
+            cs.emitted = emit_end;
+
+            int64_t q_drop = cs.next_frame - cs.queue_start;
+            if (q_drop >= 2048) {
+                if (q_drop < static_cast<int64_t>(cs.queue.size())) {
+                    const size_t drop = static_cast<size_t>(q_drop);
+                    const size_t remaining = cs.queue.size() - drop;
+                    std::memmove(cs.queue.data(), cs.queue.data() + drop,
+                                 remaining * sizeof(float));
+                    cs.queue.resize(remaining);
+                    cs.queue_start += static_cast<int64_t>(drop);
+                } else {
+                    cs.queue_start += static_cast<int64_t>(cs.queue.size());
+                    cs.queue.clear();
+                }
+            }
+
+            const int64_t a_drop = cs.emitted - cs.acc_start;
+            if (a_drop >= 2048) {
+                if (a_drop < static_cast<int64_t>(cs.acc.size())) {
+                    const size_t drop = static_cast<size_t>(a_drop);
+                    const size_t remaining = cs.acc.size() - drop;
+                    std::memmove(cs.acc.data(), cs.acc.data() + drop,
+                                 remaining * sizeof(float));
+                    cs.acc.resize(remaining);
+                    cs.acc_start += static_cast<int64_t>(drop);
+                } else {
+                    cs.acc_start += static_cast<int64_t>(cs.acc.size());
+                    cs.acc.clear();
+                }
+            }
+        }
+    }
+
 };
+

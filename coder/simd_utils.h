@@ -30,10 +30,7 @@ inline __m256 pow_ps(__m256 x, __m256 y) {
     ix = _mm256_add_epi32(_mm256_and_si256(ix, _mm256_set1_epi32(0x007fffff)), bias);
     const __m256 m = _mm256_castsi256_ps(ix);
 
-    const __m256 den = _mm256_add_ps(m, one);
-    __m256 rcp = _mm256_rcp_ps(den);
-    rcp = _mm256_mul_ps(rcp, _mm256_fnmadd_ps(den, rcp, _mm256_set1_ps(2.0f)));
-    const __m256 z  = _mm256_mul_ps(_mm256_sub_ps(m, one), rcp);
+    const __m256 z  = _mm256_div_ps(_mm256_sub_ps(m, one), _mm256_add_ps(m, one));
     const __m256 z2 = _mm256_mul_ps(z, z);
     __m256 p = _mm256_set1_ps(0.3205989f);                       
     p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(0.4121986f));      
@@ -57,42 +54,5 @@ inline __m256 pow_ps(__m256 x, __m256 y) {
     return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(q), ex));
 }
 
-#if defined(__AVX512F__)
-inline __m512 pow_ps(__m512 x, __m512 y) {
-    const __m512 one = _mm512_set1_ps(1.0f);
-    const __m512i bias = _mm512_set1_epi32(0x3f3504f3);
-    __m512i ix = _mm512_sub_epi32(_mm512_castps_si512(x), bias);
-    const __m512 e = _mm512_cvtepi32_ps(_mm512_srai_epi32(ix, 23));
-    ix = _mm512_add_epi32(_mm512_and_si512(ix, _mm512_set1_epi32(0x007fffff)), bias);
-    const __m512 m = _mm512_castsi512_ps(ix);
-
-    const __m512 den = _mm512_add_ps(m, one);
-    __m512 rcp = _mm512_rcp14_ps(den);
-    rcp = _mm512_mul_ps(rcp, _mm512_fnmadd_ps(den, rcp, _mm512_set1_ps(2.0f)));
-    const __m512 z  = _mm512_mul_ps(_mm512_sub_ps(m, one), rcp);
-    const __m512 z2 = _mm512_mul_ps(z, z);
-    __m512 p = _mm512_set1_ps(0.3205989f);
-    p = _mm512_fmadd_ps(p, z2, _mm512_set1_ps(0.4121986f));
-    p = _mm512_fmadd_ps(p, z2, _mm512_set1_ps(0.5770780f));
-    p = _mm512_fmadd_ps(p, z2, _mm512_set1_ps(0.9617967f));
-    p = _mm512_fmadd_ps(p, z2, _mm512_set1_ps(2.8853901f));
-    const __m512 log2x = _mm512_fmadd_ps(p, z, e);
-
-    __m512 t = _mm512_mul_ps(y, log2x);
-    t = _mm512_max_ps(_mm512_set1_ps(-126.0f), _mm512_min_ps(t, _mm512_set1_ps(127.0f)));
-    const __m512 n = _mm512_roundscale_ps(t, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    const __m512 f = _mm512_sub_ps(t, n);
-    __m512 q = _mm512_set1_ps(1.5403530e-4f);
-    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(1.3333558e-3f));
-    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(9.6181291e-3f));
-    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(5.5504109e-2f));
-    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(2.4022651e-1f));
-    q = _mm512_fmadd_ps(q, f, _mm512_set1_ps(6.9314718e-1f));
-    q = _mm512_fmadd_ps(q, f, one);
-    const __m512i ex = _mm512_slli_epi32(_mm512_cvtps_epi32(n), 23);
-    return _mm512_castsi512_ps(_mm512_add_epi32(_mm512_castps_si512(q), ex));
-}
-#endif
-
-}
+} 
 #endif
