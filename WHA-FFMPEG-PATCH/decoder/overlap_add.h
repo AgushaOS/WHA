@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#if defined(__AVX2__) || defined(__AVX512F__)
+#include <immintrin.h>
+#endif
  
 struct OverlapAddState {
     std::vector<float> accum;
@@ -179,3 +182,129 @@ inline int extract_remaining(OverlapAddState& ola,
     }
     return (int)remaining;
 }
+
+/* Fast direct-OLA state: keeps only the right_overlap tail (<= 96 frames)
+   in L1 cache and writes the 95% flat middle directly via AVX-512/AVX2
+   interleave with zero accum/weight traffic or divisions. */
+struct DirectOlaState {
+    alignas(64) float tail_accum[96 * 2] = {};
+    alignas(64) float tail_weight[96]    = {};
+    int tail_len     = 0;
+    int num_channels = 2;
+
+    void init(int ch) {
+        num_channels = ch;
+        tail_len = 0;
+    }
+
+    void add_block(const std::vector<std::vector<float>>& chs,
+                   int block_size, int left_overlap, int right_overlap,
+                   const std::vector<float>& window,
+                   const std::vector<float>& window_sq,
+                   std::vector<float>& dst_vec) {
+        const int hop = block_size - right_overlap;
+        const int ov  = std::min(left_overlap, tail_len);
+        const size_t ch = static_cast<size_t>(num_channels);
+        const size_t old_sz = dst_vec.size();
+        dst_vec.resize(old_sz + static_cast<size_t>(hop) * ch);
+        float* __restrict out = dst_vec.data() + old_sz;
+        const float* __restrict win    = window.data();
+        const float* __restrict win_sq = window_sq.data();
+
+        if (num_channels == 2) {
+            const float* __restrict l = chs[0].data();
+            const float* __restrict r = chs[1].data();
+
+            for (int i = 0; i < ov; ++i) {
+                const float w  = win[i];
+                const float wt = tail_weight[i] + win_sq[i];
+                const float inv_wt = (wt > 1e-9f) ? (1.0f / wt) : 0.0f;
+                out[2 * i]     = (tail_accum[2 * i]     + l[i] * w) * inv_wt;
+                out[2 * i + 1] = (tail_accum[2 * i + 1] + r[i] * w) * inv_wt;
+            }
+            for (int i = ov; i < left_overlap; ++i) {
+                const float wt = win_sq[i];
+                const float inv_wt = (wt > 1e-9f) ? (win[i] / wt) : 0.0f;
+                out[2 * i]     = l[i] * inv_wt;
+                out[2 * i + 1] = r[i] * inv_wt;
+            }
+
+            int i = left_overlap;
+#if defined(__AVX512F__)
+            const __m512i idx_lo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+            const __m512i idx_hi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+            for (; i + 16 <= hop; i += 16) {
+                const __m512 a = _mm512_loadu_ps(l + i);
+                const __m512 b = _mm512_loadu_ps(r + i);
+                _mm512_storeu_ps(out + 2 * i,      _mm512_permutex2var_ps(a, idx_lo, b));
+                _mm512_storeu_ps(out + 2 * i + 16, _mm512_permutex2var_ps(a, idx_hi, b));
+            }
+#elif defined(__AVX2__)
+            for (; i + 8 <= hop; i += 8) {
+                const __m256 a  = _mm256_loadu_ps(l + i);
+                const __m256 b  = _mm256_loadu_ps(r + i);
+                const __m256 lo = _mm256_unpacklo_ps(a, b);
+                const __m256 hi = _mm256_unpackhi_ps(a, b);
+                _mm256_storeu_ps(out + 2 * i,     _mm256_permute2f128_ps(lo, hi, 0x20));
+                _mm256_storeu_ps(out + 2 * i + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
+            }
+#endif
+            for (; i < hop; ++i) {
+                out[2 * i]     = l[i];
+                out[2 * i + 1] = r[i];
+            }
+
+            for (int j = 0; j < right_overlap; ++j) {
+                const int idx = hop + j;
+                const float w = win[idx];
+                tail_accum[2 * j]     = l[idx] * w;
+                tail_accum[2 * j + 1] = r[idx] * w;
+                tail_weight[j]        = win_sq[idx];
+            }
+            tail_len = right_overlap;
+        } else {
+            const float* __restrict s = chs[0].data();
+            for (int i = 0; i < ov; ++i) {
+                const float wt = tail_weight[i] + win_sq[i];
+                const float inv_wt = (wt > 1e-9f) ? (1.0f / wt) : 0.0f;
+                out[i] = (tail_accum[i] + s[i] * win[i]) * inv_wt;
+            }
+            for (int i = ov; i < left_overlap; ++i) {
+                const float wt = win_sq[i];
+                out[i] = (wt > 1e-9f) ? (s[i] * win[i] / wt) : 0.0f;
+            }
+            if (hop > left_overlap) {
+                std::memcpy(out + left_overlap, s + left_overlap,
+                            static_cast<size_t>(hop - left_overlap) * sizeof(float));
+            }
+            for (int j = 0; j < right_overlap; ++j) {
+                const int idx = hop + j;
+                tail_accum[j]  = s[idx] * win[idx];
+                tail_weight[j] = win_sq[idx];
+            }
+            tail_len = right_overlap;
+        }
+    }
+
+    void flush_tail(std::vector<float>& dst_vec) {
+        if (tail_len <= 0) return;
+        const size_t ch = static_cast<size_t>(num_channels);
+        const size_t old_sz = dst_vec.size();
+        dst_vec.resize(old_sz + static_cast<size_t>(tail_len) * ch);
+        float* __restrict out = dst_vec.data() + old_sz;
+        if (num_channels == 2) {
+            for (int i = 0; i < tail_len; ++i) {
+                const float wt = tail_weight[i];
+                const float inv_wt = (wt > 1e-9f) ? (1.0f / wt) : 0.0f;
+                out[2 * i]     = tail_accum[2 * i]     * inv_wt;
+                out[2 * i + 1] = tail_accum[2 * i + 1] * inv_wt;
+            }
+        } else {
+            for (int i = 0; i < tail_len; ++i) {
+                const float wt = tail_weight[i];
+                out[i] = (wt > 1e-9f) ? (tail_accum[i] / wt) : 0.0f;
+            }
+        }
+        tail_len = 0;
+    }
+};
