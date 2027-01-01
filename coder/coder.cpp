@@ -33,6 +33,7 @@
 #include "table.h"
 #include "kidx_huff.h"
 #include "entropy_models.h"
+#include "wha_tags.h"
 #include "stats_dump.h"
 
 #ifndef M_PI
@@ -766,6 +767,9 @@ struct CLIOptions {
 
     uint32_t max_blocks    = 0;
     bool     verbose       = false;
+
+    std::vector<std::pair<std::string, std::string>> tags;
+    std::vector<std::string> cover_files;
 };
 
 static void print_help_encoder()
@@ -799,6 +803,10 @@ I/O:
   --output <path>              Output file (default <input>.wha)
   --max-blocks <n>             Stop after n blocks (debug)
 
+Metadata (OpusTags / VorbisComment):
+  --tag KEY=VALUE              Add metadata tag (repeatable, e.g. TITLE="Song")
+  --cover <image_path>         Embed cover art (JPEG/PNG/WebP/GIF, repeatable)
+
 Logging:
   --quiet, -q                  Suppress progress (Default)
   --verbose, -v                Verbose
@@ -825,6 +833,20 @@ static bool parse_encoder_args(int argc, char** argv, CLIOptions& o)
         else if (a == "--is-base")    { if(!need("--is-base")) return false; o.is_base = std::stoi(argv[++i]); }
         else if (a == "--output")     { if(!need("--output")) return false; o.output_file = argv[++i]; }
         else if (a == "--max-blocks") { if(!need("--max-blocks")) return false; o.max_blocks = (uint32_t)std::stoul(argv[++i]); }
+        else if (a == "--tag") {
+            if (!need("--tag")) return false;
+            std::string kv = argv[++i];
+            size_t eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0) {
+                std::cerr << "--tag expects KEY=VALUE\n";
+                return false;
+            }
+            o.tags.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        }
+        else if (a == "--cover") {
+            if (!need("--cover")) return false;
+            o.cover_files.push_back(argv[++i]);
+        }
         else if (a == "--sbr-weights") {
             if (i + 2 >= argc) { std::cerr << "--sbr-weights needs 2 values\n"; return false; }
             o.sbr_w0 = std::stof(argv[++i]);
@@ -1823,9 +1845,24 @@ StreamEncodeStats compress_audio_streaming_to_file(
     if (!opts.enable_sbr) coding_flags |= 0x08;
     coding_flags |= (uint8_t)((opts.block_mode & 0x03) << 4);
 
+    std::vector<uint8_t> metadata_chunk;
+    if (!opts.tags.empty() || !opts.cover_files.empty()) {
+        std::vector<std::pair<std::string, std::string>> all_tags = opts.tags;
+        for (const auto& cover_path : opts.cover_files) {
+            std::string b64 = wha_tags::encode_picture_file_base64(cover_path, 3, "");
+            all_tags.emplace_back("METADATA_BLOCK_PICTURE", std::move(b64));
+        }
+        metadata_chunk = wha_tags::build_whatags_chunk(all_tags, "WHA 4.0");
+        coding_flags |= wha_tags::FLAG_HAS_METADATA;
+    }
+
     StreamBlockWriter writer(opts.output_file);
     writer.write_header(coding_flags, SBR_W0, SBR_W1, sr, num_channels,
                         0u, target_kbps, (uint32_t)total_frames);
+    if (!metadata_chunk.empty()) {
+        writer.file.write(reinterpret_cast<const char*>(metadata_chunk.data()),
+                          static_cast<std::streamsize>(metadata_chunk.size()));
+    }
 
     PWPT wpt;
     PredContext pred_ctx;
@@ -1873,9 +1910,9 @@ StreamEncodeStats compress_audio_streaming_to_file(
                 if (!pow_flushed) {
                     pow_flushed = true;
                     if (!opts.speed_mode && pow_enc) {
-                        tail_buf.clear(); pow_enc->flush(tail_buf);
-                        audio_buffer.insert(audio_buffer.end(), tail_buf.begin(), tail_buf.end());
-                        if (!tail_buf.empty()) continue;
+                        const size_t before = audio_buffer.size();
+                        pow_enc->flush(audio_buffer);
+                        if (audio_buffer.size() > before) continue;
                     }
                 }
                 break;
@@ -1884,12 +1921,12 @@ StreamEncodeStats compress_audio_streaming_to_file(
                 &wav, opts.read_buffer, read_chunk.data());
             if (frames_read == 0) { eof = true; continue; }
             if (!opts.speed_mode) {
-                processed_buf.clear();
-                pow_enc->process(read_chunk.data(), (size_t)frames_read, processed_buf);
-                audio_buffer.insert(audio_buffer.end(), processed_buf.begin(), processed_buf.end());
+                pow_enc->process(read_chunk.data(), (size_t)frames_read, audio_buffer);
             } else {
-                audio_buffer.insert(audio_buffer.end(), read_chunk.begin(),
-                                    read_chunk.begin() + frames_read * num_channels);
+                const size_t n_fl = (size_t)frames_read * (size_t)num_channels;
+                const size_t old_sz = audio_buffer.size();
+                audio_buffer.resize(old_sz + n_fl);
+                std::memcpy(audio_buffer.data() + old_sz, read_chunk.data(), n_fl * sizeof(float));
             }
         }
     };
@@ -1903,21 +1940,23 @@ StreamEncodeStats compress_audio_streaming_to_file(
         ensure_data_available(current_pos + analyze_len);
         if ((int)(buffer_start + (audio_buffer.size() - audio_head) / num_channels) <= current_pos) break;
 
-        size_t need_an = (size_t)analyze_len * num_channels;
-        if (analyze_buf.size() != need_an) analyze_buf.resize(need_an);
         size_t offset = audio_head + (current_pos - (int)buffer_start) * num_channels;
-        if (offset + need_an <= audio_buffer.size()) {
-            std::memcpy(analyze_buf.data(), audio_buffer.data() + offset, need_an * sizeof(float));
-        } else {
-            size_t avail = audio_buffer.size() - offset;
-            if (avail > 0) std::memcpy(analyze_buf.data(), audio_buffer.data() + offset, avail * sizeof(float));
-            std::memset(analyze_buf.data() + avail, 0, (need_an - avail) * sizeof(float));
-        }
 
         bool is_transient;
         if      (opts.block_mode == 1) is_transient = false;
         else if (opts.block_mode == 2) is_transient = true;
-        else                           is_transient = detect_transient_block_stereo(analyze_buf, num_channels);
+        else {
+            size_t need_an = (size_t)analyze_len * num_channels;
+            if (analyze_buf.size() != need_an) analyze_buf.resize(need_an);
+            if (offset + need_an <= audio_buffer.size()) {
+                std::memcpy(analyze_buf.data(), audio_buffer.data() + offset, need_an * sizeof(float));
+            } else {
+                size_t avail = audio_buffer.size() - offset;
+                if (avail > 0) std::memcpy(analyze_buf.data(), audio_buffer.data() + offset, avail * sizeof(float));
+                std::memset(analyze_buf.data() + avail, 0, (need_an - avail) * sizeof(float));
+            }
+            is_transient = detect_transient_block_stereo(analyze_buf, num_channels);
+        }
 
         int block_size, right_overlap, level;
         if (is_transient) { block_size = 1024; right_overlap = (int)(48 * overlap_factor); level = 4; }
@@ -1936,25 +1975,45 @@ StreamEncodeStats compress_audio_streaming_to_file(
 
         size_t offset_block = audio_head + (current_pos - (int)buffer_start) * num_channels;
         size_t avail_block = (offset_block < audio_buffer.size()) ? (audio_buffer.size() - offset_block) : 0;
-        size_t copy_samples = std::min(avail_block, need_blk);
-        if (copy_samples > 0)
-            std::memcpy(block.data(), audio_buffer.data() + offset_block, copy_samples * sizeof(float));
-        if (copy_samples < need_blk)
-            std::memset(block.data() + copy_samples, 0, (need_blk - copy_samples) * sizeof(float));
-
         const std::vector<float>& window = get_window(block_size, left_overlap, right_overlap);
-        if (num_channels == 2) {
-            float* bp = block.data();
-            const float* wp = window.data();
-            for (int i = 0; i < block_size; ++i) {
-                const float w = wp[i];
-                bp[i * 2] *= w;
-                bp[i * 2 + 1] *= w;
+        const float* __restrict wp = window.data();
+        float* __restrict bp = block.data();
+        const int mid_start = left_overlap;
+        const int mid_end   = block_size - right_overlap;
+        if (__builtin_expect(avail_block >= need_blk, 1)) {
+            const float* __restrict src = audio_buffer.data() + offset_block;
+            if (num_channels == 2) {
+                for (int i = 0; i < mid_start; ++i) {
+                    const float w = wp[i];
+                    bp[i * 2] = src[i * 2] * w;
+                    bp[i * 2 + 1] = src[i * 2 + 1] * w;
+                }
+                if (mid_end > mid_start)
+                    std::memcpy(bp + (size_t)mid_start * 2, src + (size_t)mid_start * 2,
+                                (size_t)(mid_end - mid_start) * 2 * sizeof(float));
+                for (int i = mid_end; i < block_size; ++i) {
+                    const float w = wp[i];
+                    bp[i * 2] = src[i * 2] * w;
+                    bp[i * 2 + 1] = src[i * 2 + 1] * w;
+                }
+            } else {
+                for (int i = 0; i < mid_start; ++i) bp[i] = src[i] * wp[i];
+                if (mid_end > mid_start)
+                    std::memcpy(bp + mid_start, src + mid_start,
+                                (size_t)(mid_end - mid_start) * sizeof(float));
+                for (int i = mid_end; i < block_size; ++i) bp[i] = src[i] * wp[i];
             }
         } else {
-            float* bp = block.data();
-            const float* wp = window.data();
-            for (int i = 0; i < block_size; ++i) bp[i] *= wp[i];
+            if (avail_block > 0)
+                std::memcpy(bp, audio_buffer.data() + offset_block, avail_block * sizeof(float));
+            std::memset(bp + avail_block, 0, (need_blk - avail_block) * sizeof(float));
+            if (num_channels == 2) {
+                for (int i = 0; i < mid_start; ++i) { bp[i * 2] *= wp[i]; bp[i * 2 + 1] *= wp[i]; }
+                for (int i = mid_end; i < block_size; ++i) { bp[i * 2] *= wp[i]; bp[i * 2 + 1] *= wp[i]; }
+            } else {
+                for (int i = 0; i < mid_start; ++i) bp[i] *= wp[i];
+                for (int i = mid_end; i < block_size; ++i) bp[i] *= wp[i];
+            }
         }
 
         bool block_is_full = (current_pos + block_size <= (int)total_frames);
@@ -2030,7 +2089,9 @@ StreamEncodeStats compress_audio_streaming_to_file(
     stats.block_count = writer.block_count;
     stats.long_blocks = writer.long_blocks;
     stats.short_blocks = writer.short_blocks;
-    stats.total_file_bytes = 32 + static_cast<size_t>(writer.block_count) * 2 + writer.total_payload_bytes;
+    stats.total_file_bytes = 32 + metadata_chunk.size()
+                           + static_cast<size_t>(writer.block_count) * 2
+                           + writer.total_payload_bytes;
     stats.speed_mode = opts.speed_mode;
     stats.coding_flags = coding_flags;
     return stats;
