@@ -1,13 +1,4 @@
 #pragma once
-/*
- * High-speed header-only 2048-point Real FFT (R2C / C2R) for WHA PowCodec.
- * Uses 1024-point SoA Stockham Radix-4 complex FFT (4^5 = 1024) with native
- * AVX-512F (16-wide) on Zen 5 / AVX-512 CPUs and AVX2+FMA (8-wide) fallback.
- *
- * Output convention matches FFTW3F fftwf_plan_dft_r2c_1d / c2r_1d(2048):
- *   - r2c produces NBINS = 1025 complex bins in SoA arrays (re[1025], im[1025])
- *   - c2r produces 2048 unnormalized real samples: c2r(r2c(x)) == 2048 * x
- */
 
 #include <cmath>
 #include <cstdint>
@@ -21,14 +12,11 @@
 namespace wha_fft {
 
 struct Tables2048 {
-    /* Stockham radix-4 twiddles: W_{4m}^j = cos(2*pi*j/(4m)) - i*sin(2*pi*j/(4m))
-       Stage 0 (m=1) has all twiddles == 1. */
     alignas(64) float s1_c1[16], s1_s1[16], s1_c2[16], s1_s2[16], s1_c3[16], s1_s3[16];
     alignas(64) float s2_c1[16], s2_s1[16], s2_c2[16], s2_s2[16], s2_c3[16], s2_s3[16];
     alignas(64) float s3_c1[64], s3_s1[64], s3_c2[64], s3_s2[64], s3_c3[64], s3_s3[64];
     alignas(64) float s4_c1[256], s4_s1[256], s4_c2[256], s4_s2[256], s4_c3[256], s4_s3[256];
 
-    /* Real-FFT unpack/pack twiddles for k = 0..511: cos/sin(2*pi*k/2048) */
     alignas(64) float rc[512], rs[512];
 
     Tables2048() {
@@ -73,8 +61,6 @@ inline const Tables2048& tables2048() {
 static inline void store4_interleaved_16(float* __restrict dst,
                                          __m512 y0, __m512 y1,
                                          __m512 y2, __m512 y3) {
-    /* Input: 16 groups of (y0[i], y1[i], y2[i], y3[i])
-       Output: 64 contiguous floats dst[4*i + r] */
     const __m512 t0 = _mm512_unpacklo_ps(y0, y1);
     const __m512 t1 = _mm512_unpackhi_ps(y0, y1);
     const __m512 t2 = _mm512_unpacklo_ps(y2, y3);
@@ -85,46 +71,38 @@ static inline void store4_interleaved_16(float* __restrict dst,
     const __m512 q2 = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t1), _mm512_castps_pd(t3)));
     const __m512 q3 = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t1), _mm512_castps_pd(t3)));
 
-    /* Now q0 has groups {0, 4, 8, 12}, q1 has {1, 5, 9, 13},
-           q2 has {2, 6, 10, 14}, q3 has {3, 7, 11, 15} (each group = 128-bit = 4 floats).
-       Transpose 4x4 of 128-bit lanes! */
-    const __m512 u0 = _mm512_shuffle_f32x4(q0, q1, 0x88); /* {0, 8, 1, 9}   */
-    const __m512 u1 = _mm512_shuffle_f32x4(q0, q1, 0xDD); /* {4, 12, 5, 13} */
-    const __m512 u2 = _mm512_shuffle_f32x4(q2, q3, 0x88); /* {2, 10, 3, 11} */
-    const __m512 u3 = _mm512_shuffle_f32x4(q2, q3, 0xDD); /* {6, 14, 7, 15} */
+    const __m512 u0 = _mm512_shuffle_f32x4(q0, q1, 0x88); 
+    const __m512 u1 = _mm512_shuffle_f32x4(q0, q1, 0xDD); 
+    const __m512 u2 = _mm512_shuffle_f32x4(q2, q3, 0x88); 
+    const __m512 u3 = _mm512_shuffle_f32x4(q2, q3, 0xDD); 
 
-    _mm512_store_ps(dst + 0,  _mm512_shuffle_f32x4(u0, u2, 0x88)); /* {0, 1, 2, 3}     */
-    _mm512_store_ps(dst + 16, _mm512_shuffle_f32x4(u1, u3, 0x88)); /* {4, 5, 6, 7}     */
-    _mm512_store_ps(dst + 32, _mm512_shuffle_f32x4(u0, u2, 0xDD)); /* {8, 9, 10, 11}   */
-    _mm512_store_ps(dst + 48, _mm512_shuffle_f32x4(u1, u3, 0xDD)); /* {12, 13, 14, 15} */
+    _mm512_store_ps(dst + 0,  _mm512_shuffle_f32x4(u0, u2, 0x88)); 
+    _mm512_store_ps(dst + 16, _mm512_shuffle_f32x4(u1, u3, 0x88)); 
+    _mm512_store_ps(dst + 32, _mm512_shuffle_f32x4(u0, u2, 0xDD)); 
+    _mm512_store_ps(dst + 48, _mm512_shuffle_f32x4(u1, u3, 0xDD)); 
 }
 
 static inline void store4_blocks4_16(float* __restrict dst,
                                      __m512 y0, __m512 y1,
                                      __m512 y2, __m512 y3) {
-    /* Each y_r holds 4 groups of 4 floats (128-bit lanes g=0,1,2,3).
-       We want dst[16*g + 4*r + 0..3] = lane g of y_r!
-       Exact 4x4 transpose of 128-bit lanes! */
-    const __m512 u0 = _mm512_shuffle_f32x4(y0, y1, 0x88); /* {y0[0], y0[2], y1[0], y1[2]} */
-    const __m512 u1 = _mm512_shuffle_f32x4(y0, y1, 0xDD); /* {y0[1], y0[3], y1[1], y1[3]} */
-    const __m512 u2 = _mm512_shuffle_f32x4(y2, y3, 0x88); /* {y2[0], y2[2], y3[0], y3[2]} */
-    const __m512 u3 = _mm512_shuffle_f32x4(y2, y3, 0xDD); /* {y2[1], y2[3], y3[1], y3[3]} */
+    const __m512 u0 = _mm512_shuffle_f32x4(y0, y1, 0x88);
+    const __m512 u1 = _mm512_shuffle_f32x4(y0, y1, 0xDD); 
+    const __m512 u2 = _mm512_shuffle_f32x4(y2, y3, 0x88); 
+    const __m512 u3 = _mm512_shuffle_f32x4(y2, y3, 0xDD); 
 
-    _mm512_store_ps(dst + 0,  _mm512_shuffle_f32x4(u0, u2, 0x88)); /* g=0: y0[0],y1[0],y2[0],y3[0] */
-    _mm512_store_ps(dst + 16, _mm512_shuffle_f32x4(u1, u3, 0x88)); /* g=1: y0[1],y1[1],y2[1],y3[1] */
-    _mm512_store_ps(dst + 32, _mm512_shuffle_f32x4(u0, u2, 0xDD)); /* g=2: y0[2],y1[2],y2[2],y3[2] */
-    _mm512_store_ps(dst + 48, _mm512_shuffle_f32x4(u1, u3, 0xDD)); /* g=3: y0[3],y1[3],y2[3],y3[3] */
+    _mm512_store_ps(dst + 0,  _mm512_shuffle_f32x4(u0, u2, 0x88)); 
+    _mm512_store_ps(dst + 16, _mm512_shuffle_f32x4(u1, u3, 0x88)); 
+    _mm512_store_ps(dst + 32, _mm512_shuffle_f32x4(u0, u2, 0xDD)); 
+    _mm512_store_ps(dst + 48, _mm512_shuffle_f32x4(u1, u3, 0xDD)); 
 }
 
 template <bool INV>
 static inline void cmul_512(__m512 xr, __m512 xi, __m512 c, __m512 s,
                             __m512& yr, __m512& yi) {
     if constexpr (!INV) {
-        /* (xr + i*xi) * (c - i*s) = (xr*c + xi*s) + i*(xi*c - xr*s) */
         yr = _mm512_fmadd_ps(xr, c, _mm512_mul_ps(xi, s));
         yi = _mm512_fnmadd_ps(xr, s, _mm512_mul_ps(xi, c));
     } else {
-        /* (xr + i*xi) * (c + i*s) = (xr*c - xi*s) + i*(xi*c + xr*s) */
         yr = _mm512_fnmadd_ps(xi, s, _mm512_mul_ps(xr, c));
         yi = _mm512_fmadd_ps(xr, s, _mm512_mul_ps(xi, c));
     }
@@ -165,13 +143,11 @@ static inline void radix4_512(__m512 a0r, __m512 a0i,
     }
 }
 
-/* 1024-point SoA complex FFT (in a_re/a_im, result written to b_re/b_im after 5 stages). */
 template <bool INV>
 static inline void fft1024_soa(float* __restrict a_re, float* __restrict a_im,
                                float* __restrict b_re, float* __restrict b_im) {
     const Tables2048& tbl = tables2048();
 
-    /* Stage 0: m=1, q=256 (a -> b), no twiddles */
     for (int k = 0; k < 256; k += 16) {
         __m512 y0r, y0i, y1r, y1i, y2r, y2i, y3r, y3i;
         radix4_512<INV>(
@@ -184,7 +160,6 @@ static inline void fft1024_soa(float* __restrict a_re, float* __restrict a_im,
         store4_interleaved_16(b_im + 4 * k, y0i, y1i, y2i, y3i);
     }
 
-    /* Stage 1: m=4, q=64 (b -> a), 4 groups of 4 per __m512 */
     {
         const __m512 c1 = _mm512_load_ps(tbl.s1_c1), s1 = _mm512_load_ps(tbl.s1_s1);
         const __m512 c2 = _mm512_load_ps(tbl.s1_c2), s2 = _mm512_load_ps(tbl.s1_s2);
@@ -205,7 +180,6 @@ static inline void fft1024_soa(float* __restrict a_re, float* __restrict a_im,
         }
     }
 
-    /* Stage 2: m=16, q=16 (a -> b), exact 1x __m512 per sub-DFT, zero shuffles! */
     {
         const __m512 c1 = _mm512_load_ps(tbl.s2_c1), s1 = _mm512_load_ps(tbl.s2_s1);
         const __m512 c2 = _mm512_load_ps(tbl.s2_c2), s2 = _mm512_load_ps(tbl.s2_s2);
@@ -229,7 +203,6 @@ static inline void fft1024_soa(float* __restrict a_re, float* __restrict a_im,
         }
     }
 
-    /* Stage 3: m=64, q=4 (b -> a), 4x __m512 per sub-DFT, zero shuffles! */
     for (int k = 0; k < 4; ++k) {
         const int in_base  = k * 64;
         const int out_base = k * 256;
@@ -255,7 +228,6 @@ static inline void fft1024_soa(float* __restrict a_re, float* __restrict a_im,
         }
     }
 
-    /* Stage 4: m=256, q=1 (a -> b), 16x __m512, zero shuffles! */
     for (int j = 0; j < 256; j += 16) {
         __m512 a1r, a1i, a2r, a2i, a3r, a3i;
         cmul_512<INV>(_mm512_load_ps(a_re + j + 256), _mm512_load_ps(a_im + j + 256),
@@ -276,14 +248,12 @@ static inline void fft1024_soa(float* __restrict a_re, float* __restrict a_im,
     }
 }
 
-/* Fused windowed R2C(2048): reads real[0..2047] * win[0..2047], writes spec_re/im[0..1024]. */
 static inline void r2c_2048_windowed(const float* __restrict x,
                                      const float* __restrict win,
                                      float* __restrict spec_re,
                                      float* __restrict spec_im,
                                      float* __restrict tmp_re,
                                      float* __restrict tmp_im) {
-    /* Load 2048 real samples * win, split even -> tmp_re[0..1023], odd -> tmp_im[0..1023] */
     const __m512i idx_even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
     const __m512i idx_odd  = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
     for (int k = 0; k < 1024; k += 16) {
@@ -293,10 +263,8 @@ static inline void r2c_2048_windowed(const float* __restrict x,
         _mm512_store_ps(tmp_im + k, _mm512_permutex2var_ps(v0, idx_odd,  v1));
     }
 
-    /* 1024-pt complex FFT: tmp -> spec (first 1024 floats hold Z[0..1023]) */
     fft1024_soa<false>(tmp_re, tmp_im, spec_re, spec_im);
 
-    /* Unpack real spectrum in-place on spec_re/spec_im [0..1024] */
     const Tables2048& tbl = tables2048();
     const float z0r = spec_re[0], z0i = spec_im[0];
     const float z512r = spec_re[512], z512i = spec_im[512];
@@ -304,10 +272,9 @@ static inline void r2c_2048_windowed(const float* __restrict x,
     const __m512 half = _mm512_set1_ps(0.5f);
     const __m512i rev16 = _mm512_setr_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
 
-    /* k = 1..511 in 16-wide chunks starting at k = 1 (31 full vectors: 1..496, then tail 497..511) */
     int k = 1;
     for (; k + 16 <= 512; k += 16) {
-        const int m_lo = 1024 - (k + 15); /* spec[m_lo .. m_lo+15] reversed == spec[1024-k .. 1024-(k+15)] */
+        const int m_lo = 1024 - (k + 15); 
         const __m512 zkr = _mm512_loadu_ps(spec_re + k);
         const __m512 zki = _mm512_loadu_ps(spec_im + k);
         const __m512 zmr = _mm512_permutexvar_ps(rev16, _mm512_loadu_ps(spec_re + m_lo));
@@ -353,12 +320,6 @@ static inline void r2c_2048_windowed(const float* __restrict x,
     spec_im[1024] = 0.0f;
 }
 
-/* C2R(2048): reads spec_re/im[0..1024], produces 2048 real samples interleaved
-   into tmp_re[0..1023] (even) and tmp_im[0..1023] (odd), then writes windowed
-   OLA directly:
-     out_hop[0..1023] = prev_ola[0..1023] + time[0..1023]*win_scaled[0..1023] (all * inv_win_norm)
-     prev_ola[0..1023] = time[1024..2047]*win_scaled[1024..2047]
-*/
 static inline void c2r_2048_raw(const float* __restrict spec_re,
                                 const float* __restrict spec_im,
                                 float* __restrict a_re,
@@ -414,10 +375,8 @@ static inline void c2r_2048_raw(const float* __restrict spec_re,
         a_im[m] = or_ - ei;
     }
 
-    /* 1024-pt inverse complex FFT: a -> b */
     fft1024_soa<true>(a_re, a_im, b_re, b_im);
 
-    /* Interleave b_re[k] (even) and b_im[k] (odd) -> out_real[2k, 2k+1] */
     const __m512i idx_lo = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
     const __m512i idx_hi = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
     for (int i = 0; i < 1024; i += 16) {
@@ -428,11 +387,6 @@ static inline void c2r_2048_raw(const float* __restrict spec_re,
     }
 }
 
-/* Fused C2R(2048) + Synthesis Window + 50% OLA:
-   Reads spec_re/im[0..1024], writes finalized hop out_hop[0..1023] (when emit_hop)
-   and updates prev_ola[0..1023] directly with zero intermediate 2048-float buffer!
-   win_first_norm[i]  = win[i]        / (2048 * (win[i]^2 + win[i+1024]^2))
-   win_second_norm[i] = win[i + 1024] / (2048 * (win[i]^2 + win[i+1024]^2)) */
 static inline void c2r_2048_ola(const float* __restrict spec_re,
                                 const float* __restrict spec_im,
                                 float* __restrict a_re,
@@ -530,15 +484,15 @@ static inline void store4_interleaved_8(float* __restrict dst,
     const __m256 t2 = _mm256_unpacklo_ps(y2, y3);
     const __m256 t3 = _mm256_unpackhi_ps(y2, y3);
 
-    const __m256 q0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0)); /* g0, g4 */
-    const __m256 q1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2)); /* g1, g5 */
-    const __m256 q2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0)); /* g2, g6 */
-    const __m256 q3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2)); /* g3, g7 */
+    const __m256 q0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 q1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2)); 
+    const __m256 q2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0)); 
+    const __m256 q3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2)); 
 
-    _mm256_store_ps(dst + 0,  _mm256_permute2f128_ps(q0, q1, 0x20)); /* g0, g1 */
-    _mm256_store_ps(dst + 8,  _mm256_permute2f128_ps(q2, q3, 0x20)); /* g2, g3 */
-    _mm256_store_ps(dst + 16, _mm256_permute2f128_ps(q0, q1, 0x31)); /* g4, g5 */
-    _mm256_store_ps(dst + 24, _mm256_permute2f128_ps(q2, q3, 0x31)); /* g6, g7 */
+    _mm256_store_ps(dst + 0,  _mm256_permute2f128_ps(q0, q1, 0x20));
+    _mm256_store_ps(dst + 8,  _mm256_permute2f128_ps(q2, q3, 0x20));
+    _mm256_store_ps(dst + 16, _mm256_permute2f128_ps(q0, q1, 0x31)); 
+    _mm256_store_ps(dst + 24, _mm256_permute2f128_ps(q2, q3, 0x31)); 
 }
 
 static inline void store4_blocks4_8(float* __restrict dst,

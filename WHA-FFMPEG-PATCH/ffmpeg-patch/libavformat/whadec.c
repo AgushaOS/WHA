@@ -1,5 +1,5 @@
 /*
- * WHA (Wavelet Hierarchical Audio) demuxer (container v30 / block v44)
+ * WHA (Wavelet Hierarchical Audio) demuxer (container v30 / block v44 + WHATags)
  *
  * This file is part of FFmpeg.
  *
@@ -21,18 +21,38 @@
 #include <math.h>
 #include <string.h>
 
+#include "libavutil/avstring.h"
+#include "libavutil/base64.h"
 #include "libavutil/channel_layout.h"
+#include "libavutil/dict.h"
 #include "libavutil/intfloat.h"
 #include "libavutil/intreadwrite.h"
+#include "libavutil/mem.h"
 
 #include "avformat.h"
 #include "avio_internal.h"
 #include "demux.h"
+#include "flac_picture.h"
 #include "internal.h"
+
+#if defined(__has_include) && __has_include("libavformat/vorbis/comment.h")
+#include "libavformat/vorbis/comment.h"
+#define WHA_HAS_NEW_VORBIS_COMMENT 1
+#else
+#include "vorbiscomment.h"
+#define WHA_HAS_NEW_VORBIS_COMMENT 0
+#endif
 
 #define WHA_HEADER_SIZE       32
 #define WHA_CONTAINER_VERSION 30
 #define WHA_BLOCK_VERSION     44
+#define WHA_FLAG_HAS_METADATA 0x40
+#define WHA_TAGS_HEADER_SIZE  12
+#define WHA_TAGS_MAX_SIZE     (64u * 1024u * 1024u)
+
+static const uint8_t WHA_TAGS_MAGIC[8] = {
+    'W', 'H', 'A', 'T', 'a', 'g', 's', '\0'
+};
 
 typedef struct WhaDemuxContext {
     uint32_t block_count;
@@ -63,6 +83,114 @@ static int wha_probe(const AVProbeData *p)
     return AVPROBE_SCORE_MAX;
 }
 
+#if !WHA_HAS_NEW_VORBIS_COMMENT
+/* Standalone VorbisComment + METADATA_BLOCK_PICTURE reader for FFmpeg <= 8.0 */
+static void wha_vorbis_comment_read_compat(AVFormatContext *s, uint8_t *buf, uint32_t size)
+{
+    uint32_t pos = 0, vlen, count;
+
+    if (size < 8)
+        return;
+    vlen = AV_RL32(buf + pos); pos += 4;
+    if (vlen > size - pos || size - pos - vlen < 4)
+        return;
+    pos += vlen;
+
+    count = AV_RL32(buf + pos); pos += 4;
+    for (uint32_t i = 0; i < count && pos + 4 <= size; i++) {
+        uint32_t elen = AV_RL32(buf + pos);
+        char *entry, *eq;
+        uint32_t klen, vslen;
+        char backup;
+
+        pos += 4;
+        if (elen > size - pos)
+            break;
+
+        entry = (char *)(buf + pos);
+        eq = memchr(entry, '=', elen);
+        if (eq && eq > entry) {
+            klen  = (uint32_t)(eq - entry);
+            vslen = elen - klen - 1;
+            if (vslen > 0) {
+                char *val = eq + 1;
+                entry[klen] = '\0';
+                backup = val[vslen];
+                val[vslen] = '\0';
+
+                if (!av_strcasecmp(entry, "METADATA_BLOCK_PICTURE")) {
+                    int dec_max = AV_BASE64_DECODE_SIZE(vslen);
+                    uint8_t *pict = av_malloc((size_t)dec_max + AV_INPUT_BUFFER_PADDING_SIZE);
+                    if (pict) {
+                        int ret = av_base64_decode(pict, val, dec_max);
+                        if (ret > 0)
+                            ff_flac_parse_picture(s, &pict, ret, 0);
+                        av_freep(&pict);
+                    }
+                } else {
+                    if (av_dict_get(s->metadata, entry, NULL, 0))
+                        av_dict_set(&s->metadata, entry, ";", AV_DICT_APPEND);
+                    av_dict_set(&s->metadata, entry, val, AV_DICT_APPEND);
+                }
+
+                entry[klen] = '=';
+                val[vslen]  = backup;
+            }
+        }
+        pos += elen;
+    }
+
+    ff_metadata_conv(&s->metadata, NULL, ff_vorbiscomment_metadata_conv);
+}
+#endif
+
+static int wha_read_metadata(AVFormatContext *s)
+{
+    uint8_t thdr[WHA_TAGS_HEADER_SIZE];
+    uint32_t payload_size;
+    uint8_t *buf;
+    int ret;
+
+    ret = ffio_read_size(s->pb, thdr, WHA_TAGS_HEADER_SIZE);
+    if (ret < 0)
+        return ret;
+
+    if (memcmp(thdr, WHA_TAGS_MAGIC, 8) != 0) {
+        av_log(s, AV_LOG_ERROR, "Invalid WHATags metadata magic\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    payload_size = AV_RL32(thdr + 8);
+    if (payload_size > WHA_TAGS_MAX_SIZE) {
+        av_log(s, AV_LOG_ERROR, "WHATags metadata chunk too large (%u bytes)\n",
+               payload_size);
+        return AVERROR_INVALIDDATA;
+    }
+
+    if (payload_size == 0)
+        return 0;
+
+    /* ff_vorbis_comment_read requires a writable buffer with 1 byte trailing padding */
+    buf = av_malloc((size_t)payload_size + 1);
+    if (!buf)
+        return AVERROR(ENOMEM);
+
+    ret = ffio_read_size(s->pb, buf, (int)payload_size);
+    if (ret < 0) {
+        av_free(buf);
+        return ret;
+    }
+    buf[payload_size] = 0;
+
+#if WHA_HAS_NEW_VORBIS_COMMENT
+    ff_vorbis_comment_read(s, &s->metadata, buf, (int)payload_size, 1);
+#else
+    wha_vorbis_comment_read_compat(s, buf, payload_size);
+#endif
+    av_free(buf);
+    return 0;
+}
+
 static int wha_read_header(AVFormatContext *s)
 {
     WhaDemuxContext *c = s->priv_data;
@@ -71,6 +199,7 @@ static int wha_read_header(AVFormatContext *s)
     uint32_t sr, block_count, total_frames;
     uint8_t channels;
     float target_kbps, per_channel_kbps, overlap_factor;
+    int has_metadata;
     int ret;
 
     st = avformat_new_stream(s, NULL);
@@ -101,6 +230,9 @@ static int wha_read_header(AVFormatContext *s)
         return AVERROR_PATCHWELCOME;
     }
 
+    has_metadata = (hdr[5] & WHA_FLAG_HAS_METADATA) != 0;
+    hdr[5]      &= ~WHA_FLAG_HAS_METADATA;
+
     sr           = AV_RL32(hdr + 14);
     channels     = hdr[18];
     block_count  = AV_RL32(hdr + 19);
@@ -124,6 +256,12 @@ static int wha_read_header(AVFormatContext *s)
     st->start_time = 0;
     if (total_frames > 0)
         st->duration = total_frames;
+
+    if (has_metadata) {
+        ret = wha_read_metadata(s);
+        if (ret < 0)
+            return ret;
+    }
 
     per_channel_kbps = target_kbps / (float)channels;
     overlap_factor   = (per_channel_kbps <= 0.0f) ? (2.0f / 3.0f) : 1.0f;

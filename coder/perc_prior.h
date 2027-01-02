@@ -191,30 +191,45 @@ inline void compute_channel_priority_into(
 
         float corr = 0.0f;
         float norm_prev = 0.0f;
-        float norm_cur = 0.0f;
+        float norm_cur = (prev_size >= cur_size) ? abs_energy : 0.0f;
 
         float prev_energy = 0.0f;
         float prev_peak = 0.0f;
 
         const size_t N = std::min(cur_size, prev_size);
+        const bool same_size = (prev_size == cur_size);
 
         size_t j = 0;
 #ifdef WHA_AVX2
         if (N >= 8) {
             const __m256 sign = _mm256_set1_ps(-0.0f);
-            __m256 vc = _mm256_setzero_ps(), vp = vc, vn = vc, vm = vc;
-            for (; j + 8 <= N; j += 8) {
-                const __m256 pv = _mm256_loadu_ps(prev.data() + j);
-                const __m256 cv = _mm256_loadu_ps(cur.data() + j);
-                vc = _mm256_fmadd_ps(cv, pv, vc);
-                vp = _mm256_fmadd_ps(pv, pv, vp);
-                vn = _mm256_fmadd_ps(cv, cv, vn);
-                vm = _mm256_max_ps(vm, _mm256_andnot_ps(sign, pv));
+            __m256 vc = _mm256_setzero_ps(), vp = vc, vm = vc;
+            if (__builtin_expect(same_size, 1)) {
+                for (; j + 8 <= N; j += 8) {
+                    const __m256 pv = _mm256_loadu_ps(prev.data() + j);
+                    const __m256 cv = _mm256_loadu_ps(cur.data() + j);
+                    vc = _mm256_fmadd_ps(cv, pv, vc);
+                    vp = _mm256_fmadd_ps(pv, pv, vp);
+                    vm = _mm256_max_ps(vm, _mm256_andnot_ps(sign, pv));
+                }
+                corr = simd::hsum(vc);
+                norm_prev = prev_energy = simd::hsum(vp);
+                prev_peak = simd::hmax(vm);
+            } else {
+                __m256 vn = vc;
+                for (; j + 8 <= N; j += 8) {
+                    const __m256 pv = _mm256_loadu_ps(prev.data() + j);
+                    const __m256 cv = _mm256_loadu_ps(cur.data() + j);
+                    vc = _mm256_fmadd_ps(cv, pv, vc);
+                    vp = _mm256_fmadd_ps(pv, pv, vp);
+                    vn = _mm256_fmadd_ps(cv, cv, vn);
+                    vm = _mm256_max_ps(vm, _mm256_andnot_ps(sign, pv));
+                }
+                corr = simd::hsum(vc);
+                norm_prev = prev_energy = simd::hsum(vp);
+                norm_cur = simd::hsum(vn);
+                prev_peak = simd::hmax(vm);
             }
-            corr = simd::hsum(vc);
-            norm_prev = prev_energy = simd::hsum(vp);
-            norm_cur = simd::hsum(vn);
-            prev_peak = simd::hmax(vm);
         }
 #endif
         for (size_t k = j; k < prev_size; ++k) {
@@ -229,7 +244,7 @@ inline void compute_channel_priority_into(
 
                 corr += cv * pv;
                 norm_prev += pv * pv;
-                norm_cur += cv * cv;
+                if (!same_size) norm_cur += cv * cv;
             }
         }
 
@@ -271,49 +286,45 @@ inline void compute_channel_priority_into(
 
         if (cur_size >= 16 && abs_energy > eps) {
 
-            double s00 = 0.0;
             double s01 = 0.0;
-            double s11 = 0.0;
             double sy0 = 0.0;
             double sy1 = 0.0;
             double ar_energy = 0.0;
 
             const int count = (int)cur_size;
+            const float* __restrict cp = cur.data();
 
             int k0 = 2;
 #ifdef WHA_AVX2
             {
-                __m256d v00 = _mm256_setzero_pd(), v01 = v00, v11 = v00,
-                        vy0 = v00, vy1 = v00, ven = v00;
+                __m256d v01 = _mm256_setzero_pd(), vy0 = v01, vy1 = v01, ven = v01;
                 for (; k0 + 4 <= count; k0 += 4) {
-                    const __m256d a = _mm256_cvtps_pd(_mm_loadu_ps(cur.data() + k0 - 1));
-                    const __m256d b = _mm256_cvtps_pd(_mm_loadu_ps(cur.data() + k0 - 2));
-                    const __m256d y = _mm256_cvtps_pd(_mm_loadu_ps(cur.data() + k0));
-                    v00 = _mm256_fmadd_pd(a, a, v00);
+                    const __m256d a = _mm256_cvtps_pd(_mm_loadu_ps(cp + k0 - 1));
+                    const __m256d b = _mm256_cvtps_pd(_mm_loadu_ps(cp + k0 - 2));
+                    const __m256d y = _mm256_cvtps_pd(_mm_loadu_ps(cp + k0));
                     v01 = _mm256_fmadd_pd(a, b, v01);
-                    v11 = _mm256_fmadd_pd(b, b, v11);
                     vy0 = _mm256_fmadd_pd(a, y, vy0);
                     vy1 = _mm256_fmadd_pd(b, y, vy1);
                     ven = _mm256_fmadd_pd(y, y, ven);
                 }
-                s00 = simd::hsum(v00); s01 = simd::hsum(v01); s11 = simd::hsum(v11);
+                s01 = simd::hsum(v01);
                 sy0 = simd::hsum(vy0); sy1 = simd::hsum(vy1); ar_energy = simd::hsum(ven);
             }
 #endif
             for (int k = k0; k < count; ++k) {
-                const double a = cur[k - 1];
-                const double b = cur[k - 2];
-                const double y = cur[k];
-
-                s00 += a * a;
+                const double a = cp[k - 1];
+                const double b = cp[k - 2];
+                const double y = cp[k];
                 s01 += a * b;
-                s11 += b * b;
-
                 sy0 += a * y;
                 sy1 += b * y;
-
                 ar_energy += y * y;
             }
+
+            const double c0 = cp[0], c1 = cp[1];
+            const double cn1 = cp[count - 1], cn2 = cp[count - 2];
+            double s00 = ar_energy - cn1 * cn1 + c1 * c1;
+            double s11 = s00 - cn2 * cn2 + c0 * c0;
 
             const double s00_raw = s00;
             const double s11_raw = s11;
@@ -373,25 +384,32 @@ inline void compute_channel_priority_into(
                 1e-9f
             );
 
+        auto fast_log2_pos = [](float x) -> float {
+            int32_t bits;
+            std::memcpy(&bits, &x, sizeof(bits));
+            const int32_t e = (bits - 0x3f3504f3) >> 23;
+            bits -= e * (1 << 23);
+            float m;
+            std::memcpy(&m, &bits, sizeof(m));
+            const float t = (m - 1.0f) / (m + 1.0f);
+            const float t2 = t * t;
+            return static_cast<float>(e) + t * (2.8853900818f + t2 * (0.9617966939f +
+                   t2 * (0.5770780164f + t2 * 0.4121985831f)));
+        };
+
         const float rms_ratio =
             (cur_rms + noise_floor) /
             (prev_rms + noise_floor);
 
         const float energy_attack =
-            std::clamp(
-                log2f(rms_ratio),
-                0.0f, 4.0f
-            );
+            (rms_ratio <= 1.0f) ? 0.0f : std::min(fast_log2_pos(rms_ratio), 4.0f);
 
         const float peak_ratio =
             (max_v + noise_floor) /
             (prev_peak + noise_floor);
 
         const float peak_attack =
-            std::clamp(
-                log2f(peak_ratio),
-                0.0f, 4.0f
-            );
+            (peak_ratio <= 1.0f) ? 0.0f : std::min(fast_log2_pos(peak_ratio), 4.0f);
 
         const float cur_crest =
             max_v / (cur_rms + noise_floor);
@@ -399,14 +417,9 @@ inline void compute_channel_priority_into(
         const float prev_crest =
             prev_peak / (prev_rms + noise_floor);
 
+        const float crest_ratio = (cur_crest + 1.0f) / (prev_crest + 1.0f);
         const float crest_attack =
-            std::clamp(
-                log2f(
-                    (cur_crest + 1.0f) /
-                    (prev_crest + 1.0f)
-                ),
-                0.0f, 2.0f
-            );
+            (crest_ratio <= 1.0f) ? 0.0f : std::min(fast_log2_pos(crest_ratio), 2.0f);
 
         float transient =
             (0.50f * energy_attack +
@@ -449,8 +462,16 @@ inline void compute_channel_priority_into(
     if (has_tags)
         *prev_band_tags = *band_tags;
 
-    for (int i = 0; i < band_count; ++i)
-        prev_coeffs[i] = *bands[i];
+    for (int i = 0; i < band_count; ++i) {
+        const auto& src = *bands[i];
+        auto& dst = prev_coeffs[i];
+        if (dst.size() == src.size()) {
+            if (!src.empty())
+                std::memcpy(dst.data(), src.data(), src.size() * sizeof(float));
+        } else {
+            dst = src;
+        }
+    }
 
     float sum = 0.0f;
 

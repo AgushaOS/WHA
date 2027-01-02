@@ -2,10 +2,14 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -x "$SCRIPT_DIR/../libwha/build.sh" ]]; then
+    LIBWHA_DIR="$(cd "$SCRIPT_DIR/../libwha" && pwd)"
+else
+    LIBWHA_DIR="$(cd "$SCRIPT_DIR/../../WHA-FFMPEG-PATCH/libwha" && pwd)"
+fi
 
 echo "1. Building libwha..."
-"$ROOT_DIR/libwha/build.sh"
+"$LIBWHA_DIR/build.sh"
 
 echo "2. Building VLC 3.0 WHA plugin (libwha_plugin.so)..."
 make -C "$SCRIPT_DIR" clean all

@@ -736,7 +736,6 @@ private:
                 offset += size;
             }
 
-            /* Apply gain_ to SoA spec_re_/spec_im_ */
 #if defined(__AVX512F__)
             for (int i = 0; i < 1024; i += 16) {
                 const __m512 g = _mm512_load_ps(gain_ + i);

@@ -1,0 +1,31 @@
+g++ -o code coder/*.cpp \
+    -std=c++23 \
+    -Ofast \
+    -march=native \
+    -mtune=native \
+    -mavx2 -mfma \
+    -funroll-loops \
+    -fomit-frame-pointer \
+    -flto=auto \
+    -fno-semantic-interposition \
+    -fno-plt \
+    -DNDEBUG \
+    -I/usr/local/include \
+    -L/usr/local/lib \
+    -lfftw3f -lm 
+    
+g++ -o decode decoder/*.cpp \
+    -std=c++23 \
+    -Ofast \
+    -march=native \
+    -mtune=native \
+    -mavx2 -mfma \
+    -funroll-loops \
+    -fomit-frame-pointer \
+    -flto=auto \
+    -fno-semantic-interposition \
+    -fno-plt \
+    -DNDEBUG \
+    -I/usr/local/include \
+    -L/usr/local/lib \
+    -lfftw3f -lm

@@ -17,7 +17,11 @@ struct ScaleExp10Tables {
             const int max = (1 << bits) - 1;
             for (int i = 0; i <= max; ++i) {
                 float log_step = SCALE_LOG_MIN + i * (SCALE_LOG_MAX - SCALE_LOG_MIN) / (float)max;
+#if defined(__GLIBC__)
                 lut[bits - QUANT_BITS_MIN][i] = exp10f(log_step);
+#else
+                lut[bits - QUANT_BITS_MIN][i] = std::pow(10.0f, log_step);
+#endif
             }
         }
     }

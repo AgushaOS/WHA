@@ -114,8 +114,6 @@ inline std::string detect_image_mime(const std::vector<uint8_t>& img,
     return "application/octet-stream";
 }
 
-/* Encode an image file into a standard RFC 7845 / FLAC METADATA_BLOCK_PICTURE
-   base64 string ready to store under the VorbisComment key METADATA_BLOCK_PICTURE. */
 inline std::string encode_picture_file_base64(const std::string& path,
                                               uint32_t picture_type = 3,
                                               const std::string& description = "") {
@@ -141,15 +139,14 @@ inline std::string encode_picture_file_base64(const std::string& path,
     block.insert(block.end(), description.begin(), description.end());
     append_be32(block, width);
     append_be32(block, height);
-    append_be32(block, 0); /* color depth */
-    append_be32(block, 0); /* indexed colors */
+    append_be32(block, 0); 
+    append_be32(block, 0); 
     append_be32(block, static_cast<uint32_t>(img.size()));
     block.insert(block.end(), img.begin(), img.end());
 
     return base64_encode(block.data(), block.size());
 }
 
-/* Build complete WHATags chunk: [8B "WHATags\0"][4B LE payload_size][VorbisComment body] */
 inline std::vector<uint8_t> build_whatags_chunk(
     const std::vector<std::pair<std::string, std::string>>& tags,
     const std::string& vendor = "WHA 4.0") {

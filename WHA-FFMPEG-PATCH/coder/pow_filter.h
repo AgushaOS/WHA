@@ -44,7 +44,6 @@ public:
 
         low_bitrate_mode_ = (kbps_per_channel_ < 32.0f);
 
-        /* Pre-trigger static FFT2048 table initialization */
         (void)wha_fft::tables2048();
 
         constexpr float inv_nfft = 1.0f / static_cast<float>(NFFT);
@@ -180,7 +179,6 @@ private:
     alignas(64) float win_first_norm_[HOP];
     alignas(64) float win_second_norm_[HOP];
 
-    /* Scratch buffers for FFT (16 KB total, L1-resident) */
     alignas(64) float spec_re_[1040];
     alignas(64) float spec_im_[1040];
     alignas(64) float tmp_re_[1040];
@@ -426,7 +424,6 @@ private:
 
         wha_fft::r2c_2048_windowed(frame, win_, spec_re_, spec_im_, tmp_re_, tmp_im_);
 
-        /* Pure SoA magnitude^2 + max_mag_sq + spectral scaling (zero AoS shuffle!) */
         float max_mag_sq = 0.0f;
 #if defined(__AVX512F__)
         __m512 vmax = _mm512_setzero_ps();
@@ -491,9 +488,6 @@ private:
         spec_re_[1024] *= nyq_sc;
         spec_im_[1024] = 0.0f;
 
-        /* Reuse mags_/tmp_re_? No, keep tmp_re_/tmp_im_ + separate scratch or reuse spec_re_?
-           Note: c2r_2048_ola reads spec_re_/spec_im_ into a_re/a_im (tmp_re_/tmp_im_) FIRST,
-           then FFTs a -> b (into spec_re_/spec_im_ — safe because spec is no longer read!). */
         wha_fft::c2r_2048_ola(spec_re_, spec_im_,
                               tmp_re_, tmp_im_,
                               spec_re_, spec_im_,

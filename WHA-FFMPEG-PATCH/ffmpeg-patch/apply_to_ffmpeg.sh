@@ -8,7 +8,6 @@ FFMPEG_DIR="${1:-$ROOT_DIR/ffmpeg-src}"
 echo "1. Сборка libwha..."
 "$ROOT_DIR/libwha/build.sh"
 
-
 if command -v ffmpeg >/dev/null 2>&1; then
     SYS_VER=$(ffmpeg -version | head -n1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n1 || true)
 else
@@ -32,10 +31,14 @@ cp "$SCRIPT_DIR/libavformat/whadec.c"   "$FFMPEG_DIR/libavformat/"
 cp "$SCRIPT_DIR/libavformat/whaenc.c"   "$FFMPEG_DIR/libavformat/"
 
 echo "4. Применение патча регистрации FFmpeg..."
-if git -C "$FFMPEG_DIR" apply --check "$SCRIPT_DIR/ffmpeg-wha.patch" 2>/dev/null; then
+if command -v python3 >/dev/null 2>&1; then
+    python3 "$SCRIPT_DIR/patch_ffmpeg.py" "$FFMPEG_DIR"
+elif git -C "$FFMPEG_DIR" apply --check "$SCRIPT_DIR/ffmpeg-wha.patch" 2>/dev/null; then
     git -C "$FFMPEG_DIR" apply "$SCRIPT_DIR/ffmpeg-wha.patch"
 else
-    echo "Патч уже применен или обнаружены конфликты; пропускаем git apply."
+    echo "ОШИБКА: не удалось применить патч (установите python3 или проверьте версию FFmpeg)." >&2
+    git -C "$FFMPEG_DIR" apply --check "$SCRIPT_DIR/ffmpeg-wha.patch" || true
+    exit 1
 fi
 
 PKG_DIR="$ROOT_DIR/libwha/build/install/lib/pkgconfig"

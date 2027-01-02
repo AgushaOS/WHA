@@ -6,7 +6,7 @@ VLC_CFLAGS := $(shell $(PKG_CONFIG) --cflags vlc-plugin)
 VLC_LIBS   := $(shell $(PKG_CONFIG) --libs vlc-plugin)
 VLC_PLUGIN_DIR := $(shell $(PKG_CONFIG) --variable=pluginsdir vlc-plugin 2>/dev/null || echo /usr/lib/vlc/plugins)
 
-LIBWHA_DIR := ../libwha
+LIBWHA_DIR := $(if $(wildcard ../libwha/build.sh),../libwha,../../WHA-FFMPEG-PATCH/libwha)
 LIBWHA_INC := $(LIBWHA_DIR)/build/install/include
 LIBWHA_LIB := $(LIBWHA_DIR)/build/install/lib/libwha.a
 

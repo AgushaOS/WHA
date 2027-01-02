@@ -1,4 +1,4 @@
-# WHA Plugin for VLC 3.x (Linux & Windows)
+# WHA Plugin for VLC 3.x (Linux & Windows) (Later will be translated to English)
 
 Нативный плагин для VLC Media Player 3.x (`libwha_plugin.so` для Linux / `libwha_plugin.dll` для Windows 64-bit), добавляющий прямое воспроизведение `.wha` файлов и WHA-дорожек без конвертации:
 

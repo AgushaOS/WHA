@@ -8,7 +8,11 @@
 extern "C" {
 #endif
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(WHA_STATIC)
+#define WHA_API
+#elif defined(_WIN32)
+#define WHA_API __declspec(dllexport)
+#elif defined(__GNUC__) || defined(__clang__)
 #define WHA_API __attribute__((visibility("default")))
 #else
 #define WHA_API
@@ -29,6 +33,15 @@ extern "C" {
 #define WHA_FLAG_NO_SBR             0x08
 #define WHA_FLAG_BLOCK_MODE_SHIFT   4
 #define WHA_FLAG_BLOCK_MODE_MASK    0x30
+#define WHA_FLAG_HAS_METADATA       0x40
+
+/* Optional OpusTags-style VorbisComment chunk immediately following the 32-byte
+   WHA1 header when WHA_FLAG_HAS_METADATA is set in coding_flags:
+     [8 bytes "WHATags\0"][uint32_t LE payload_size][VorbisComment body] */
+#define WHA_TAGS_MAGIC              "WHATags"
+#define WHA_TAGS_MAGIC_SIZE         8
+#define WHA_TAGS_HEADER_SIZE        12
+#define WHA_TAGS_MAX_SIZE           (64u * 1024u * 1024u)
 
 #define WHA_BLOCK_MODE_AUTO         0
 #define WHA_BLOCK_MODE_LONG_ONLY    1
@@ -119,6 +132,8 @@ WHA_API int         wha_decoder_send_packet(WhaDecoder *dec,
 WHA_API int         wha_decoder_receive_pcm(WhaDecoder *dec,
                                             const float **out_pcm,
                                             size_t *out_frames);
+
+WHA_API size_t      wha_decoder_pending_frames(const WhaDecoder *dec);
 
 WHA_API uint32_t    wha_decoder_get_sample_rate(const WhaDecoder *dec);
 WHA_API int         wha_decoder_get_channels(const WhaDecoder *dec);

@@ -1,0 +1,185 @@
+diff --git a/configure b/configure
+index 4bfe0cf..2b04df1 100755
+--- a/configure
++++ b/configure
+@@ -302,6 +302,7 @@ External library support:
+   --enable-libvpx          enable VP8 and VP9 de/encoding via libvpx [no]
+   --enable-libvvenc        enable H.266/VVC encoding via vvenc [no]
+   --enable-libwebp         enable WebP encoding via libwebp [no]
++  --enable-libwha          enable WHA (Wavelet Hierarchical Audio) de/encoding via libwha [no]
+   --enable-libx264         enable H.264 encoding via x264 [no]
+   --enable-libx265         enable HEVC encoding via x265 [no]
+   --enable-libxeve         enable EVC encoding via libxeve [no]
+@@ -2132,6 +2133,7 @@ EXTERNAL_LIBRARY_LIST="
+     libvpx
+     libvvenc
+     libwebp
++    libwha
+     libxevd
+     libxevdb
+     libxeve
+@@ -3899,6 +3901,8 @@ libvpx_vp9_encoder_deps="libvpx"
+ libvvenc_encoder_deps="libvvenc"
+ libwebp_encoder_deps="libwebp"
+ libwebp_anim_encoder_deps="libwebp"
++libwha_decoder_deps="libwha"
++libwha_encoder_deps="libwha"
+ libx262_encoder_deps="libx262"
+ libx262_encoder_select="qpfile"
+ libx264_encoder_deps="libx264"
+@@ -7498,6 +7502,7 @@ enabled libvvenc          && require_pkg_config libvvenc "libvvenc >= 1.6.1" "vv
+ enabled libwebp           && {
+     enabled libwebp_encoder      && require_pkg_config libwebp "libwebp >= 0.2.0" webp/encode.h WebPGetEncoderVersion
+     enabled libwebp_anim_encoder && check_pkg_config libwebp_anim_encoder "libwebpmux >= 0.4.0" webp/mux.h WebPAnimEncoderOptionsInit; }
++enabled libwha            && require_pkg_config libwha wha wha.h wha_encoder_create
+ enabled libx264           && require_pkg_config libx264 x264 "stdint.h x264.h" x264_encoder_encode &&
+                              require_cpp_condition libx264 x264.h "X264_BUILD >= 155" && {
+                              [ "$toolchain" != "msvc" ] ||
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index 0c5dc36..e4255cf 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -1249,6 +1249,8 @@ OBJS-$(CONFIG_LIBVPX_VP9_ENCODER)         += libvpxenc.o
+ OBJS-$(CONFIG_LIBVVENC_ENCODER)           += libvvenc.o
+ OBJS-$(CONFIG_LIBWEBP_ENCODER)            += libwebpenc_common.o libwebpenc.o
+ OBJS-$(CONFIG_LIBWEBP_ANIM_ENCODER)       += libwebpenc_common.o libwebpenc_animencoder.o
++OBJS-$(CONFIG_LIBWHA_DECODER)             += libwhadec.o
++OBJS-$(CONFIG_LIBWHA_ENCODER)             += libwhaenc.o
+ OBJS-$(CONFIG_LIBX262_ENCODER)            += libx264.o
+ OBJS-$(CONFIG_LIBX264_ENCODER)            += libx264.o
+ OBJS-$(CONFIG_LIBX265_ENCODER)            += libx265.o
+diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
+index 272418d..2049b84 100644
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -835,6 +835,8 @@ extern const FFCodec ff_libvvenc_encoder;
+ /* preferred over libwebp */
+ extern const FFCodec ff_libwebp_anim_encoder;
+ extern const FFCodec ff_libwebp_encoder;
++extern const FFCodec ff_libwha_encoder;
++extern const FFCodec ff_libwha_decoder;
+ extern const FFCodec ff_libx262_encoder;
+ extern const FFCodec ff_libx264_encoder;
+ extern const FFCodec ff_libx264rgb_encoder;
+diff --git a/libavcodec/codec_desc.c b/libavcodec/codec_desc.c
+index e3706a8..3857142 100644
+--- a/libavcodec/codec_desc.c
++++ b/libavcodec/codec_desc.c
+@@ -3632,6 +3632,13 @@ static const AVCodecDescriptor codec_descriptors[] = {
+         .long_name = NULL_IF_CONFIG_SMALL("DSS/DS2 with mixed block formats"),
+         .props     = AV_CODEC_PROP_INTRA_ONLY | AV_CODEC_PROP_LOSSY,
+     },
++    {
++        .id        = AV_CODEC_ID_WHA,
++        .type      = AVMEDIA_TYPE_AUDIO,
++        .name      = "wha",
++        .long_name = NULL_IF_CONFIG_SMALL("WHA (Wavelet Hierarchical Audio)"),
++        .props     = AV_CODEC_PROP_LOSSY,
++    },
+ 
+     /* subtitle codecs */
+     {
+diff --git a/libavcodec/codec_id.h b/libavcodec/codec_id.h
+index 612e777..7ee561c 100644
+--- a/libavcodec/codec_id.h
++++ b/libavcodec/codec_id.h
+@@ -569,6 +569,7 @@ enum AVCodecID {
+     AV_CODEC_ID_DRA,
+     AV_CODEC_ID_DS2,
+     AV_CODEC_ID_DSS_MIXED,
++    AV_CODEC_ID_WHA,
+ 
+     /* subtitle codecs */
+     AV_CODEC_ID_FIRST_SUBTITLE = 0x17000,          ///< A dummy ID pointing at the start of subtitle codecs.
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+index 0266d39..70e6870 100644
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -659,6 +659,8 @@ OBJS-$(CONFIG_WTV_DEMUXER)               += wtvdec.o wtv_common.o \
+                                             asf.o
+ OBJS-$(CONFIG_WTV_MUXER)                 += wtvenc.o wtv_common.o \
+                                             asf.o
++OBJS-$(CONFIG_WHA_DEMUXER)               += whadec.o flac_picture.o \
++                                            vorbis/comment/reader.o \
++                                            vorbis/comment/writer.o
++OBJS-$(CONFIG_WHA_MUXER)                 += whaenc.o vorbis/comment/writer.o
+ OBJS-$(CONFIG_WV_DEMUXER)                += wvdec.o wv.o apetag.o img2.o
+ OBJS-$(CONFIG_WVE_DEMUXER)               += wvedec.o pcm.o
+ OBJS-$(CONFIG_WV_MUXER)                  += wvenc.o wv.o apetag.o img2.o
+diff --git a/libavformat/allformats.c b/libavformat/allformats.c
+index b121a4a..7d1a0aa 100644
+--- a/libavformat/allformats.c
++++ b/libavformat/allformats.c
+@@ -540,6 +540,8 @@ extern const FFInputFormat  ff_wsvqa_demuxer;
+ extern const FFInputFormat  ff_wtv_demuxer;
+ extern const FFOutputFormat ff_wtv_muxer;
+ extern const FFInputFormat  ff_wve_demuxer;
++extern const FFInputFormat  ff_wha_demuxer;
++extern const FFOutputFormat ff_wha_muxer;
+ extern const FFInputFormat  ff_wv_demuxer;
+ extern const FFOutputFormat ff_wv_muxer;
+ extern const FFInputFormat  ff_xa_demuxer;
+diff --git a/libavformat/matroska.c b/libavformat/matroska.c
+index 60584e2..ce3c993 100644
+--- a/libavformat/matroska.c
++++ b/libavformat/matroska.c
+@@ -58,6 +58,7 @@ const CodecTags ff_mkv_codec_tags[]={
+     {"A_TTA1"           , AV_CODEC_ID_TTA},
+     {"A_VORBIS"         , AV_CODEC_ID_VORBIS},
+     {"A_WAVPACK4"       , AV_CODEC_ID_WAVPACK},
++    {"A_WHA"            , AV_CODEC_ID_WHA},
+ 
+     {"D_WEBVTT/SUBTITLES"   , AV_CODEC_ID_WEBVTT},
+     {"D_WEBVTT/CAPTIONS"    , AV_CODEC_ID_WEBVTT},
+diff --git a/libavformat/nut.c b/libavformat/nut.c
+index f317435..7270f49 100644
+--- a/libavformat/nut.c
++++ b/libavformat/nut.c
+@@ -226,6 +226,7 @@ const AVCodecTag ff_nut_audio_extra_tags[] = {
+     { AV_CODEC_ID_MP3,              MKTAG('M', 'P', '3', ' ') },
+     { AV_CODEC_ID_OPUS,             MKTAG('O', 'p', 'u', 's') },
+     { AV_CODEC_ID_WAVPACK,          MKTAG('w', 'v', 'p', 'k') },
++    { AV_CODEC_ID_WHA,              MKTAG('W', 'H', 'A', '1') },
+     { AV_CODEC_ID_NONE,             0                         }
+ };
+ 
+diff --git a/libavformat/wavenc.c b/libavformat/wavenc.c
+index 58624a0..99cd296 100644
+--- a/libavformat/wavenc.c
++++ b/libavformat/wavenc.c
+@@ -553,7 +553,7 @@ const FFOutputFormat ff_wav_muxer = {
+     .p.mime_type       = "audio/x-wav",
+     .p.extensions      = "wav",
+     .priv_data_size    = sizeof(WAVMuxContext),
+-    .p.audio_codec     = AV_CODEC_ID_PCM_S16LE,
++    .p.audio_codec     = AV_CODEC_ID_PCM_F32LE,
+     .p.video_codec     = AV_CODEC_ID_NONE,
+     .p.subtitle_codec  = AV_CODEC_ID_NONE,
+     .init              = wav_init,
+@@ -654,7 +654,7 @@ const FFOutputFormat ff_w64_muxer = {
+     .p.long_name       = NULL_IF_CONFIG_SMALL("Sony Wave64"),
+     .p.extensions      = "w64",
+     .priv_data_size    = sizeof(WAVMuxContext),
+-    .p.audio_codec     = AV_CODEC_ID_PCM_S16LE,
++    .p.audio_codec     = AV_CODEC_ID_PCM_F32LE,
+     .p.video_codec     = AV_CODEC_ID_NONE,
+     .p.subtitle_codec  = AV_CODEC_ID_NONE,
+     .write_header      = w64_write_header,
+diff --git a/fftools/ffmpeg_mux_init.c b/fftools/ffmpeg_mux_init.c
+index 1c8b7b7..0699d28 100644
+--- a/fftools/ffmpeg_mux_init.c
++++ b/fftools/ffmpeg_mux_init.c
+@@ -1711,10 +1711,10 @@ static int map_auto_video(Muxer *mux, const OptionsContext *o)
+     int qcr;
+ 
+     /* video: highest resolution */
+-    if (av_guess_codec(oc->oformat, NULL, oc->url, NULL, AVMEDIA_TYPE_VIDEO) == AV_CODEC_ID_NONE)
+-        return 0;
+-
+     qcr = avformat_query_codec(oc->oformat, oc->oformat->video_codec, 0);
++    if (av_guess_codec(oc->oformat, NULL, oc->url, NULL, AVMEDIA_TYPE_VIDEO) == AV_CODEC_ID_NONE &&
++        !(qcr == MKTAG('A', 'P', 'I', 'C') && opt_match_per_type_str(&o->codec_names, 'v')))
++        return 0;
+     for (int j = 0; j < nb_input_files; j++) {
+         InputFile *ifile = input_files[j];
+         InputStreamGroup *file_best_istg = NULL;

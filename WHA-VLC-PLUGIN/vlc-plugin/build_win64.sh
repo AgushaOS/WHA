@@ -18,7 +18,17 @@ set -euo pipefail
 #   USE_DOCKER      Force Docker build when set to 1.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -d "$SCRIPT_DIR/../decoder" ]]; then
+    ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+    ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+fi
+if [[ -d "$ROOT_DIR/libwha/src" ]]; then
+    LIBWHA_DIR="$ROOT_DIR/libwha"
+else
+    LIBWHA_DIR="$ROOT_DIR/WHA-FFMPEG-PATCH/libwha"
+fi
+REL_PLUGIN_DIR="${SCRIPT_DIR#"$ROOT_DIR"/}"
 
 WHA_WIN_ARCH="${WHA_WIN_ARCH:-x86-64-v3}"
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/dist-win64}"
@@ -41,10 +51,10 @@ if [[ "${USE_DOCKER:-0}" == "1" ]] || { ! command -v x86_64-w64-mingw32-g++ >/de
         -u "$(id -u):$(id -g)" \
         -v "$ROOT_DIR:/src" \
         -e WHA_WIN_ARCH="$WHA_WIN_ARCH" \
-        -e OUT_DIR="/src/vlc-plugin/dist-win64" \
+        -e OUT_DIR="/src/$REL_PLUGIN_DIR/dist-win64" \
         -e VLC_INCLUDE_DIR="/usr/include/vlc/plugins" \
         "$DOCKER_IMAGE" \
-        bash /src/vlc-plugin/build_win64.sh
+        bash "/src/$REL_PLUGIN_DIR/build_win64.sh"
     exit 0
 fi
 
@@ -84,16 +94,16 @@ echo "2. Compiling libwha decoder for Win64 ($WHA_WIN_ARCH, FFTW-free)..."
 "$WIN_CXX" -std=c++23 -Ofast -march="$WHA_WIN_ARCH" -funroll-loops \
     -fno-trapping-math -fno-math-errno -DNDEBUG \
     -DWHA_NO_FFTW -DWHA_STATIC \
-    -I"$ROOT_DIR/libwha/include" \
+    -I"$LIBWHA_DIR/include" \
     -I"$ROOT_DIR/decoder" \
-    -c "$ROOT_DIR/libwha/src/wha_decoder.cpp" \
+    -c "$LIBWHA_DIR/src/wha_decoder.cpp" \
     -o "$BUILD_TMP/wha_decoder.obj"
 
 echo "3. Compiling VLC 3.0 plugin glue (wha_vlc.c)..."
 "$WIN_CC" -O3 -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
     -D__PLUGIN__ -DWHA_STATIC -D_FILE_OFFSET_BITS=64 \
     -I"$VLC_INCLUDE_DIR" \
-    -I"$ROOT_DIR/libwha/include" \
+    -I"$LIBWHA_DIR/include" \
     -c "$SCRIPT_DIR/wha_vlc.c" \
     -o "$BUILD_TMP/wha_vlc.obj"
 

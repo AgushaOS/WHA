@@ -35,6 +35,24 @@ index 4bfe0cf..2b04df1 100755
  enabled libx264           && require_pkg_config libx264 x264 "stdint.h x264.h" x264_encoder_encode &&
                               require_cpp_condition libx264 x264.h "X264_BUILD >= 155" && {
                               [ "$toolchain" != "msvc" ] ||
+diff --git a/fftools/ffmpeg_mux_init.c b/fftools/ffmpeg_mux_init.c
+index 1c8b7b7..0699d28 100644
+--- a/fftools/ffmpeg_mux_init.c
++++ b/fftools/ffmpeg_mux_init.c
+@@ -1711,10 +1711,10 @@ static int map_auto_video(Muxer *mux, const OptionsContext *o)
+     int qcr;
+ 
+     /* video: highest resolution */
+-    if (av_guess_codec(oc->oformat, NULL, oc->url, NULL, AVMEDIA_TYPE_VIDEO) == AV_CODEC_ID_NONE)
+-        return 0;
+-
+     qcr = avformat_query_codec(oc->oformat, oc->oformat->video_codec, 0);
++    if (av_guess_codec(oc->oformat, NULL, oc->url, NULL, AVMEDIA_TYPE_VIDEO) == AV_CODEC_ID_NONE &&
++        !(qcr == MKTAG('A', 'P', 'I', 'C') && opt_match_per_type_str(&o->codec_names, 'v')))
++        return 0;
+     for (int j = 0; j < nb_input_files; j++) {
+         InputFile *ifile = input_files[j];
+         InputStreamGroup *file_best_istg = NULL;
 diff --git a/libavcodec/Makefile b/libavcodec/Makefile
 index 0c5dc36..e4255cf 100644
 --- a/libavcodec/Makefile
@@ -92,15 +110,17 @@ index 612e777..7ee561c 100644
      /* subtitle codecs */
      AV_CODEC_ID_FIRST_SUBTITLE = 0x17000,          ///< A dummy ID pointing at the start of subtitle codecs.
 diff --git a/libavformat/Makefile b/libavformat/Makefile
-index 0266d39..70e6870 100644
+index 0266d39..ccbb30e 100644
 --- a/libavformat/Makefile
 +++ b/libavformat/Makefile
-@@ -659,6 +659,8 @@ OBJS-$(CONFIG_WTV_DEMUXER)               += wtvdec.o wtv_common.o \
+@@ -659,6 +659,10 @@ OBJS-$(CONFIG_WTV_DEMUXER)               += wtvdec.o wtv_common.o \
                                              asf.o
  OBJS-$(CONFIG_WTV_MUXER)                 += wtvenc.o wtv_common.o \
                                              asf.o
-+OBJS-$(CONFIG_WHA_DEMUXER)               += whadec.o
-+OBJS-$(CONFIG_WHA_MUXER)                 += whaenc.o
++OBJS-$(CONFIG_WHA_DEMUXER)               += whadec.o flac_picture.o \
++                                            vorbis/comment/reader.o \
++                                            vorbis/comment/writer.o
++OBJS-$(CONFIG_WHA_MUXER)                 += whaenc.o vorbis/comment/writer.o
  OBJS-$(CONFIG_WV_DEMUXER)                += wvdec.o wv.o apetag.o img2.o
  OBJS-$(CONFIG_WVE_DEMUXER)               += wvedec.o pcm.o
  OBJS-$(CONFIG_WV_MUXER)                  += wvenc.o wv.o apetag.o img2.o

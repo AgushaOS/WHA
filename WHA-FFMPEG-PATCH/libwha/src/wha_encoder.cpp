@@ -8,13 +8,11 @@
    conflicts with wha_decoder.cpp (even under -flto=auto). */
 #include <bits/stdc++.h>
 #include <immintrin.h>
-#include <fftw3.h>
 #ifdef __linux__
 #include <unistd.h>
 #endif
 
 #include "wha.h"
-#include "wha_internal.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -1015,18 +1013,11 @@ struct EncoderImpl {
         audio_buffer.reserve(16384 * static_cast<size_t>(num_channels));
 
         if (!speed_mode) {
-            std::lock_guard<std::mutex> lock(wha_internal::fftw_plan_mutex());
-            wha_internal::preload_fftw_wisdom();
             pow_enc = std::make_unique<PowCodec>(num_channels, 0.85f, per_channel_kbps);
         }
     }
 
-    ~EncoderImpl() {
-        if (pow_enc) {
-            std::lock_guard<std::mutex> lock(wha_internal::fftw_plan_mutex());
-            pow_enc.reset();
-        }
-    }
+    ~EncoderImpl() = default;
 
     const std::vector<float>& get_window(int bs, int lo, int ro) {
         WindowCache& wc = (bs == 2048) ? win_long : win_short;

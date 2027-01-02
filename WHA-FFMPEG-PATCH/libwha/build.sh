@@ -2,7 +2,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [[ -d "$SCRIPT_DIR/../coder" && -d "$SCRIPT_DIR/../decoder" ]]; then
+    ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+    ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+fi
 BUILD_DIR="${BUILD_DIR:-$SCRIPT_DIR/build}"
 PREFIX="${PREFIX:-$BUILD_DIR/install}"
 

@@ -8,13 +8,17 @@
    conflicts with wha_encoder.cpp (even under -flto=auto). */
 #include <bits/stdc++.h>
 #include <immintrin.h>
+#ifndef WHA_NO_FFTW
 #include <fftw3.h>
+#endif
 #ifdef __linux__
 #include <unistd.h>
 #endif
 
 #include "wha.h"
+#ifndef WHA_NO_FFTW
 #include "wha_internal.h"
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -26,7 +30,9 @@ namespace wha_dec_detail {
 #include "entropy_decoder.h"
 #include "dequantize.h"
 #include "joint_stereo.h"
+#ifndef WHA_NO_FFTW
 #include "postfilter.h"
+#endif
 #include "pred_state.h"
 #include "codec_utils.h"
 #include "sbr_decode.h"
@@ -292,14 +298,10 @@ struct DecoderImpl {
     ModeState long_state, short_state;
     CabacState cabac;
     std::unique_ptr<PowCodec> pow_dec;
+#ifndef WHA_NO_FFTW
     std::unique_ptr<SpectralFloorPostProcessor> postproc;
-
-    /* Compact direct-OLA tail buffer: only the right_overlap (<= 96 frames)
-       overlaps with the next block; the flat middle (95% of each block) has
-       window == 1.0f and is written directly without accum/weight/division. */
-    alignas(32) float ola_tail_accum[96 * 2] = {};
-    alignas(32) float ola_tail_weight[96] = {};
-    int ola_tail_len = 0;
+#endif
+    DirectOlaState direct_ola;
 
     std::vector<int> band_shapes_long;
     std::vector<int> band_shapes_short;
@@ -400,41 +402,46 @@ struct DecoderImpl {
 
         ola_buf.reserve(4096 * static_cast<size_t>(num_channels));
         pow_buf.reserve(4096 * static_cast<size_t>(num_channels));
-        pcm_pending.reserve(4096 * static_cast<size_t>(num_channels));
-        pcm_view.reserve(4096 * static_cast<size_t>(num_channels));
+        pcm_pending.reserve(12288 * static_cast<size_t>(num_channels));
+        pcm_view.reserve(12288 * static_cast<size_t>(num_channels));
 
-        ola_tail_len = 0;
+        direct_ola.init(num_channels);
 
         if (!speed_mode) {
-            std::lock_guard<std::mutex> lock(wha_internal::fftw_plan_mutex());
-            wha_internal::preload_fftw_wisdom();
             pow_dec = std::make_unique<PowCodec>(num_channels, 0.85f, false, per_channel_kbps);
+#ifndef WHA_NO_FFTW
             if (shouldApplySpectralFloor(num_channels, target_kbps)) {
+                std::lock_guard<std::mutex> lock(wha_internal::fftw_plan_mutex());
+                wha_internal::preload_fftw_wisdom();
                 SpectralFloorPostFX::Config pp_cfg;
                 postproc = std::make_unique<SpectralFloorPostProcessor>(num_channels, pp_cfg);
             }
+#endif
         }
     }
 
     ~DecoderImpl() {
-        if (pow_dec || postproc) {
+#ifndef WHA_NO_FFTW
+        if (postproc) {
             std::lock_guard<std::mutex> lock(wha_internal::fftw_plan_mutex());
-            pow_dec.reset();
             postproc.reset();
         }
+#endif
     }
 
     void reset() {
         long_state  = ModeState{};
         short_state = ModeState{};
         cabac       = CabacState{};
-        ola_tail_len = 0;
+        direct_ola.init(num_channels);
         if (pow_dec) pow_dec->reset();
+#ifndef WHA_NO_FFTW
         if (postproc) {
             std::lock_guard<std::mutex> lock(wha_internal::fftw_plan_mutex());
             SpectralFloorPostFX::Config pp_cfg;
             postproc = std::make_unique<SpectralFloorPostProcessor>(num_channels, pp_cfg);
         }
+#endif
         ola_buf.clear();
         pow_buf.clear();
         pcm_pending.clear();
@@ -468,12 +475,14 @@ struct DecoderImpl {
         }
         const float *data_to_write = samples;
         size_t frames_to_write = frames;
+#ifndef WHA_NO_FFTW
         if (postproc) {
             int n_out = postproc->process(samples, static_cast<int>(frames));
             if (n_out <= 0) return;
             data_to_write = postproc->out_data();
             frames_to_write = static_cast<size_t>(n_out);
         }
+#endif
         if (total_frames > 0 && frames_emitted + frames_to_write > total_frames) {
             frames_to_write = (total_frames > frames_emitted)
                 ? static_cast<size_t>(total_frames - frames_emitted) : 0;
@@ -490,16 +499,19 @@ struct DecoderImpl {
         if (ola_buf.empty()) return;
         const size_t frames = ola_buf.size() / static_cast<size_t>(num_channels);
         if (!speed_mode && pow_dec) {
-            if (!postproc) {
-                /* Direct write into pcm_pending: avoids intermediate pow_buf copy. */
-                const size_t old_sz = pcm_pending.size();
-                pow_dec->process(ola_buf.data(), frames, pcm_pending);
-                clamp_pending_appended(old_sz);
-            } else {
+#ifndef WHA_NO_FFTW
+            if (postproc) {
                 pow_buf.clear();
                 pow_dec->process(ola_buf.data(), frames, pow_buf);
                 if (!pow_buf.empty())
                     emit_samples(pow_buf.data(), pow_buf.size() / static_cast<size_t>(num_channels));
+            } else
+#endif
+            {
+                /* Direct write into pcm_pending: avoids intermediate pow_buf copy. */
+                const size_t old_sz = pcm_pending.size();
+                pow_dec->process(ola_buf.data(), frames, pcm_pending);
+                clamp_pending_appended(old_sz);
             }
         } else {
             emit_samples(ola_buf.data(), frames);
@@ -507,126 +519,24 @@ struct DecoderImpl {
         ola_buf.clear();
     }
 
-    void direct_ola_block(const std::vector<std::vector<float>>& chs,
-                          int block_size, int left_overlap, int right_overlap,
-                          const std::vector<float>& window,
-                          const std::vector<float>& window_sq,
-                          std::vector<float>& dst_vec)
-    {
-        const int hop = block_size - right_overlap;
-        const int ov  = std::min(left_overlap, ola_tail_len);
-        const size_t ch = static_cast<size_t>(num_channels);
-        const size_t old_sz = dst_vec.size();
-        dst_vec.resize(old_sz + static_cast<size_t>(hop) * ch);
-        float* __restrict out = dst_vec.data() + old_sz;
-        const float* __restrict win    = window.data();
-        const float* __restrict win_sq = window_sq.data();
-
-        if (num_channels == 2) {
-            const float* __restrict l = chs[0].data();
-            const float* __restrict r = chs[1].data();
-
-            /* 1. Left overlap region [0, ov): mix with previous block's right tail */
-            for (int i = 0; i < ov; ++i) {
-                const float w  = win[i];
-                const float wt = ola_tail_weight[i] + win_sq[i];
-                const float inv_wt = (wt > 1e-9f) ? (1.0f / wt) : 0.0f;
-                out[2 * i]     = (ola_tail_accum[2 * i]     + l[i] * w) * inv_wt;
-                out[2 * i + 1] = (ola_tail_accum[2 * i + 1] + r[i] * w) * inv_wt;
-            }
-            /* If left_overlap > ola_tail_len (never on valid stream), handle remainder */
-            for (int i = ov; i < left_overlap; ++i) {
-                const float wt = win_sq[i];
-                const float inv_wt = (wt > 1e-9f) ? (win[i] / wt) : 0.0f;
-                out[2 * i]     = l[i] * inv_wt;
-                out[2 * i + 1] = r[i] * inv_wt;
-            }
-
-            /* 2. Flat middle [left_overlap, hop): window == 1.0f, pure AVX2 interleave */
-            int i = left_overlap;
-#if defined(__AVX2__)
-            for (; i + 8 <= hop; i += 8) {
-                const __m256 a  = _mm256_loadu_ps(l + i);
-                const __m256 b  = _mm256_loadu_ps(r + i);
-                const __m256 lo = _mm256_unpacklo_ps(a, b);
-                const __m256 hi = _mm256_unpackhi_ps(a, b);
-                _mm256_storeu_ps(out + 2 * i,     _mm256_permute2f128_ps(lo, hi, 0x20));
-                _mm256_storeu_ps(out + 2 * i + 8, _mm256_permute2f128_ps(lo, hi, 0x31));
-            }
-#endif
-            for (; i < hop; ++i) {
-                out[2 * i]     = l[i];
-                out[2 * i + 1] = r[i];
-            }
-
-            /* 3. Save right tail [hop, block_size) for overlap with next block */
-            for (int j = 0; j < right_overlap; ++j) {
-                const int idx = hop + j;
-                const float w = win[idx];
-                ola_tail_accum[2 * j]     = l[idx] * w;
-                ola_tail_accum[2 * j + 1] = r[idx] * w;
-                ola_tail_weight[j]        = win_sq[idx];
-            }
-            ola_tail_len = right_overlap;
-        } else {
-            const float* __restrict s = chs[0].data();
-            for (int i = 0; i < ov; ++i) {
-                const float wt = ola_tail_weight[i] + win_sq[i];
-                const float inv_wt = (wt > 1e-9f) ? (1.0f / wt) : 0.0f;
-                out[i] = (ola_tail_accum[i] + s[i] * win[i]) * inv_wt;
-            }
-            for (int i = ov; i < left_overlap; ++i) {
-                const float wt = win_sq[i];
-                out[i] = (wt > 1e-9f) ? (s[i] * win[i] / wt) : 0.0f;
-            }
-            if (hop > left_overlap) {
-                std::memcpy(out + left_overlap, s + left_overlap,
-                            static_cast<size_t>(hop - left_overlap) * sizeof(float));
-            }
-            for (int j = 0; j < right_overlap; ++j) {
-                const int idx = hop + j;
-                ola_tail_accum[j]  = s[idx] * win[idx];
-                ola_tail_weight[j] = win_sq[idx];
-            }
-            ola_tail_len = right_overlap;
-        }
-    }
-
-    void direct_ola_flush_tail(std::vector<float>& dst_vec) {
-        if (ola_tail_len <= 0) return;
-        const size_t ch = static_cast<size_t>(num_channels);
-        const size_t old_sz = dst_vec.size();
-        dst_vec.resize(old_sz + static_cast<size_t>(ola_tail_len) * ch);
-        float* __restrict out = dst_vec.data() + old_sz;
-        if (num_channels == 2) {
-            for (int i = 0; i < ola_tail_len; ++i) {
-                const float wt = ola_tail_weight[i];
-                const float inv_wt = (wt > 1e-9f) ? (1.0f / wt) : 0.0f;
-                out[2 * i]     = ola_tail_accum[2 * i]     * inv_wt;
-                out[2 * i + 1] = ola_tail_accum[2 * i + 1] * inv_wt;
-            }
-        } else {
-            for (int i = 0; i < ola_tail_len; ++i) {
-                const float wt = ola_tail_weight[i];
-                out[i] = (wt > 1e-9f) ? (ola_tail_accum[i] / wt) : 0.0f;
-            }
-        }
-        ola_tail_len = 0;
-    }
-
     void flush_eof() {
         if (eof) return;
         eof = true;
-        if ((speed_mode || !pow_dec) && !postproc) {
+#ifdef WHA_NO_FFTW
+        const bool has_postproc = false;
+#else
+        const bool has_postproc = static_cast<bool>(postproc);
+#endif
+        if ((speed_mode || !pow_dec) && !has_postproc) {
             const size_t old_sz = pcm_pending.size();
-            direct_ola_flush_tail(pcm_pending);
+            direct_ola.flush_tail(pcm_pending);
             clamp_pending_appended(old_sz);
             return;
         }
-        direct_ola_flush_tail(ola_buf);
+        direct_ola.flush_tail(ola_buf);
         flush_ola_buf();
         if (!speed_mode && pow_dec) {
-            if (!postproc) {
+            if (!has_postproc) {
                 const size_t old_sz = pcm_pending.size();
                 pow_dec->flush(pcm_pending);
                 clamp_pending_appended(old_sz);
@@ -637,6 +547,7 @@ struct DecoderImpl {
                     emit_samples(pow_buf.data(), pow_buf.size() / static_cast<size_t>(num_channels));
             }
         }
+#ifndef WHA_NO_FFTW
         if (postproc) {
             int n_out = postproc->flush();
             if (n_out > 0) {
@@ -653,6 +564,7 @@ struct DecoderImpl {
                 }
             }
         }
+#endif
     }
 
     void decode_packet(const uint8_t *data, size_t size) {
@@ -1136,15 +1048,20 @@ struct DecoderImpl {
                 recon_chs[ch].resize(block_size);
         }
 
-        if ((speed_mode || !pow_dec) && !postproc) {
+#ifdef WHA_NO_FFTW
+        const bool has_postproc = false;
+#else
+        const bool has_postproc = static_cast<bool>(postproc);
+#endif
+        if ((speed_mode || !pow_dec) && !has_postproc) {
             /* Direct OLA into pcm_pending: avoids intermediate ola_buf and OLA accum copies. */
             const size_t old_sz = pcm_pending.size();
-            direct_ola_block(recon_chs, block_size, left_overlap, right_overlap,
-                             window, window_sq, pcm_pending);
+            direct_ola.add_block(recon_chs, block_size, left_overlap, right_overlap,
+                                 window, window_sq, pcm_pending);
             clamp_pending_appended(old_sz);
         } else {
-            direct_ola_block(recon_chs, block_size, left_overlap, right_overlap,
-                             window, window_sq, ola_buf);
+            direct_ola.add_block(recon_chs, block_size, left_overlap, right_overlap,
+                                 window, window_sq, ola_buf);
             flush_ola_buf();
         }
 
@@ -1263,6 +1180,11 @@ int wha_decoder_send_packet(WhaDecoder *dec, const uint8_t *data, size_t size) {
 int wha_decoder_receive_pcm(WhaDecoder *dec, const float **out_pcm, size_t *out_frames) {
     if (!dec || !out_pcm || !out_frames) return WHA_EINVAL;
     return dec->impl.receive_pcm(out_pcm, out_frames);
+}
+
+size_t wha_decoder_pending_frames(const WhaDecoder *dec) {
+    if (!dec) return 0;
+    return dec->impl.pcm_pending.size() / static_cast<size_t>(dec->impl.num_channels);
 }
 
 uint32_t wha_decoder_get_sample_rate(const WhaDecoder *dec) {

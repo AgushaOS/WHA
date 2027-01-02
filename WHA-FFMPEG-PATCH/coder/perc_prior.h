@@ -321,8 +321,6 @@ inline void compute_channel_priority_into(
                 ar_energy += y * y;
             }
 
-            /* s00 = sum_{k=2}^{n-1} x[k-1]^2 and s11 = sum_{k=2}^{n-1} x[k-2]^2
-               derived directly from ar_energy = sum_{k=2}^{n-1} x[k]^2! */
             const double c0 = cp[0], c1 = cp[1];
             const double cn1 = cp[count - 1], cn2 = cp[count - 2];
             double s00 = ar_energy - cn1 * cn1 + c1 * c1;

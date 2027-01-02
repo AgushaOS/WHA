@@ -183,9 +183,6 @@ inline int extract_remaining(OverlapAddState& ola,
     return (int)remaining;
 }
 
-/* Fast direct-OLA state: keeps only the right_overlap tail (<= 96 frames)
-   in L1 cache and writes the 95% flat middle directly via AVX-512/AVX2
-   interleave with zero accum/weight traffic or divisions. */
 struct DirectOlaState {
     alignas(64) float tail_accum[96 * 2] = {};
     alignas(64) float tail_weight[96]    = {};
